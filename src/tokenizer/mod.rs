@@ -1,3 +1,4 @@
+mod chat_template;
 mod error;
 
 use std::fs;
@@ -5,7 +6,15 @@ use std::path::Path;
 
 use tracing::error;
 
-pub use self::error::TokenizerError;
+pub use self::chat_template::{
+    ChatTemplate,
+    Message,
+    Role,
+};
+pub use self::error::{
+    ChatTemplateError,
+    TokenizerError,
+};
 
 const TOKENIZER_FILE: &str = "tokenizer.json";
 const MAX_TOKENIZER_BYTES: u64 = 100 * 1024 * 1024;
