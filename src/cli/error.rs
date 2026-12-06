@@ -7,6 +7,15 @@ pub enum CliError {
     #[error("Model cannot be resolved from the Hugging Face cache.")]
     Resolve,
 
+    #[error(
+        "Model repository is missing or access is denied. Check the model id, accept the model \
+         license on its Hugging Face page, and set HF_TOKEN."
+    )]
+    ModelAccess,
+
+    #[error("Downloading the model snapshot failed.")]
+    Download,
+
     #[error("Opening the model weights failed.")]
     Weights,
 

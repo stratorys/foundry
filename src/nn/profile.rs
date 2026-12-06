@@ -8,7 +8,8 @@ const NS_PER_S: f64 = 1e9;
 #[serde(rename_all = "lowercase")]
 pub enum ProfileMode {
     Steps,
-    // One dispatch per command buffer: per-kernel GPU time, perturbed wall time.
+    // One dispatch per command buffer: per-kernel GPU time, perturbed wall
+    // time.
     Kernels,
 }
 

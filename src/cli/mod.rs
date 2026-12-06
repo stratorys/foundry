@@ -17,6 +17,7 @@ use foundry::metal::MetalDevice;
 use foundry::nn::ProfileMode;
 use tracing::error;
 
+use self::command::download;
 #[cfg(target_os = "macos")]
 use self::command::{
     bench_command,
@@ -35,6 +36,14 @@ pub struct Cli {
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    #[command(
+        about = "Download the files Foundry reads from a Hugging Face model repository into the \
+                 Hugging Face cache."
+    )]
+    Download {
+        #[arg(help = "Hugging Face repository id, as owner/name.")]
+        model: ModelId,
+    },
     #[command(
         about = "Generate token IDs greedily from prompt token IDs on Metal and print them as \
                  JSON."
@@ -180,6 +189,9 @@ pub fn execute(command: Command) -> Result<(), CliError> {
             })
     };
     match command {
+        Command::Download {
+            model,
+        } => download(&model),
         Command::Run {
             model,
             prompt_ids,
@@ -191,9 +203,20 @@ pub fn execute(command: Command) -> Result<(), CliError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn execute(_command: Command) -> Result<(), CliError> {
-    error!(message = "No device is available on this platform.");
-    Err(CliError::DeviceUnavailable)
+pub fn execute(command: Command) -> Result<(), CliError> {
+    match command {
+        Command::Download {
+            model,
+        } => download(&model),
+        Command::Run {
+            ..
+        }
+        | Command::Bench(_)
+        | Command::Eval(_) => {
+            error!(message = "No device is available on this platform.");
+            Err(CliError::DeviceUnavailable)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -348,7 +371,10 @@ mod tests {
         let batch = cli
             .map(|cli| match cli.command {
                 Command::Bench(args) => Some(args.batch_size),
-                Command::Run {
+                Command::Download {
+                    ..
+                }
+                | Command::Run {
                     ..
                 }
                 | Command::Eval(_) => None,

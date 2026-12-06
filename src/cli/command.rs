@@ -46,7 +46,10 @@ use foundry::nn::{
     ProfileMode,
 };
 use foundry::weights::Weights;
-use hf_hub::HFClientSync;
+use hf_hub::{
+    HFClientSync,
+    HFError,
+};
 use serde::Serialize;
 use tracing::{
     error,
@@ -64,6 +67,16 @@ use crate::cli::{
 const DEVICE: &str = "metal";
 const BENCH_REPORT_FILE: &str = "report.json";
 const EVAL_REPORT_FILE: &str = "eval.json";
+const HUB_URL: &str = "https://huggingface.co";
+// Files read by Foundry. Globs follow globset, where `*` also matches `/`.
+const SNAPSHOT_FILE_PATTERNS: [&str; 6] = [
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model.safetensors.index.json",
+    "*.safetensors",
+];
 
 #[derive(Debug, Serialize)]
 struct BenchRecord {
@@ -311,6 +324,60 @@ pub fn eval_command<D: Device>(
     Ok(())
 }
 
+pub fn download(model: &ModelId) -> Result<(), CliError> {
+    info!(message = "Downloading the model snapshot.", %model);
+    let download_start = Instant::now();
+    let directory = HFClientSync::new()
+        .map_err(|error| download_failed(model, &error))?
+        .model(model.owner.as_str(), model.name.as_str())
+        .snapshot_download()
+        .allow_patterns(SNAPSHOT_FILE_PATTERNS.map(str::to_owned).into())
+        .send()
+        .map_err(|error| download_failed(model, &error))?;
+    info!(
+        message = "Downloaded the model snapshot.",
+        %model,
+        directory = %directory.display(),
+        download_ms = %download_start.elapsed().as_millis(),
+    );
+    Ok(())
+}
+
+fn download_failed(
+    model: &ModelId,
+    error: &HFError,
+) -> CliError {
+    if is_access_denied(error) {
+        error!(
+            message = "Model repository is missing or access is denied.",
+            %model,
+            page = %format_args!("{HUB_URL}/{model}"),
+            %error,
+        );
+        return CliError::ModelAccess;
+    }
+    error!(message = "Downloading the model snapshot failed.", %model, %error);
+    CliError::Download
+}
+
+// A gated repository without access fails with 401 or 403, typed or as a plain
+// HTTP error. A missing or private repository fails when its default revision
+// is resolved.
+fn is_access_denied(error: &HFError) -> bool {
+    let http_denied = matches!(
+        error,
+        HFError::Http { context } if matches!(context.status.as_u16(), 401 | 403)
+    );
+    http_denied
+        || matches!(
+            error,
+            HFError::AuthRequired { .. }
+                | HFError::Forbidden { .. }
+                | HFError::RepoNotFound { .. }
+                | HFError::RevisionNotFound { .. }
+        )
+}
+
 fn open_snapshot(model: &ModelId) -> Result<(LlamaConfig, Weights), CliError> {
     let resolve_error = |error| {
         error!(
@@ -506,11 +573,46 @@ fn write_token_ids(
 mod tests {
     use std::num::NonZeroU32;
 
+    use hf_hub::HFError;
+
+    use crate::cli::ModelId;
     use crate::cli::command::{
         check_token_ids,
+        download_failed,
         write_token_ids,
     };
     use crate::cli::error::CliError;
+
+    #[test]
+    fn download_failure_names_access_errors_apart_from_other_errors() {
+        let model = "a/b".parse::<ModelId>().expect("a/b is a valid model id");
+        assert_eq!(
+            [
+                download_failed(
+                    &model,
+                    &HFError::RepoNotFound {
+                        repo_id: "a/b".to_owned(),
+                        context: None,
+                    }
+                ),
+                download_failed(
+                    &model,
+                    &HFError::RevisionNotFound {
+                        repo_id: "a/b".to_owned(),
+                        revision: "main".to_owned(),
+                        context: None,
+                    }
+                ),
+                download_failed(&model, &HFError::Other("connection reset".to_owned())),
+            ],
+            [
+                CliError::ModelAccess,
+                CliError::ModelAccess,
+                CliError::Download
+            ],
+            "a missing repository, an unresolvable default revision, then any other failure"
+        );
+    }
 
     #[test]
     fn check_token_ids_rejects_ids_outside_the_vocabulary() {
