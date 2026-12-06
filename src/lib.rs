@@ -5,4 +5,5 @@ pub mod generate;
 pub mod metal;
 pub mod models;
 pub mod nn;
+pub mod tokenizer;
 pub mod weights;
