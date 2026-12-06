@@ -71,4 +71,19 @@ pub enum CliError {
 
     #[error("System clock cannot be formatted as an RFC 3339 time.")]
     Timestamp,
+
+    #[error("Using the tokenizer failed.")]
+    Tokenizer,
+
+    #[error("Rendering the chat template failed.")]
+    ChatTemplate,
+
+    #[error("Reading the generation config failed.")]
+    GenerationConfig,
+
+    #[error("Sampling parameters are out of range.")]
+    Sampling,
+
+    #[error("Prompt and generated tokens exceed the model context length.")]
+    ContextTooLong,
 }

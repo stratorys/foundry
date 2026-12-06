@@ -384,6 +384,10 @@ fn is_access_denied(error: &HFError) -> bool {
 }
 
 fn open_snapshot(model: &ModelId) -> Result<(LlamaConfig, Weights), CliError> {
+    open_model(&resolve_snapshot(model)?)
+}
+
+pub(super) fn resolve_snapshot(model: &ModelId) -> Result<PathBuf, CliError> {
     let resolve_error = |error| {
         error!(
             message = "Model cannot be resolved from the Hugging Face cache.",
@@ -392,14 +396,17 @@ fn open_snapshot(model: &ModelId) -> Result<(LlamaConfig, Weights), CliError> {
         );
         CliError::Resolve
     };
-    let directory = HFClientSync::new()
+    HFClientSync::new()
         .map_err(resolve_error)?
         .model(model.owner.as_str(), model.name.as_str())
         .snapshot_download()
         .local_files_only(true)
         .send()
-        .map_err(resolve_error)?;
-    let config = LlamaConfig::open(&directory).map_err(|error| {
+        .map_err(resolve_error)
+}
+
+pub(super) fn open_model(directory: &Path) -> Result<(LlamaConfig, Weights), CliError> {
+    let config = LlamaConfig::open(directory).map_err(|error| {
         error!(
             message = "Opening the model config failed.",
             directory = %directory.display(),
@@ -407,7 +414,7 @@ fn open_snapshot(model: &ModelId) -> Result<(LlamaConfig, Weights), CliError> {
         );
         CliError::Config
     })?;
-    let weights = Weights::open(&directory).map_err(|error| {
+    let weights = Weights::open(directory).map_err(|error| {
         error!(
             message = "Opening the model weights failed.",
             directory = %directory.display(),
@@ -418,7 +425,7 @@ fn open_snapshot(model: &ModelId) -> Result<(LlamaConfig, Weights), CliError> {
     Ok((config, weights))
 }
 
-fn vocab_size(config: &LlamaConfig) -> Result<NonZeroU32, CliError> {
+pub(super) fn vocab_size(config: &LlamaConfig) -> Result<NonZeroU32, CliError> {
     u32::try_from(config.vocab_size())
         .ok()
         .and_then(NonZeroU32::new)
@@ -431,7 +438,7 @@ fn vocab_size(config: &LlamaConfig) -> Result<NonZeroU32, CliError> {
         })
 }
 
-fn check_token_ids(
+pub(super) fn check_token_ids(
     token_ids: &[u32],
     vocab_size: NonZeroU32,
 ) -> Result<(), CliError> {
@@ -449,7 +456,7 @@ fn check_token_ids(
     Err(CliError::TokenIdOutOfVocab)
 }
 
-fn load_llama<D: Device>(
+pub(super) fn load_llama<D: Device>(
     device: &mut D,
     model: &ModelId,
     config: &LlamaConfig,

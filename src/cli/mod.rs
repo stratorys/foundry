@@ -1,5 +1,6 @@
 mod command;
 mod error;
+mod text;
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -12,6 +13,7 @@ use clap::{
     Subcommand,
 };
 use foundry::bench::TimingScope;
+use foundry::generate::SamplingOverrides;
 #[cfg(target_os = "macos")]
 use foundry::metal::MetalDevice;
 use foundry::nn::ProfileMode;
@@ -26,6 +28,8 @@ use self::command::{
 };
 pub use self::error::CliError;
 use self::error::ModelIdError;
+#[cfg(target_os = "macos")]
+use self::text::generate_command;
 
 #[derive(Parser)]
 #[command(about = "Foundry LLM inference engine.")]
@@ -34,7 +38,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Debug, PartialEq, Eq, Subcommand)]
+#[derive(Debug, PartialEq, Subcommand)]
 pub enum Command {
     #[command(
         about = "Download the files Foundry reads from a Hugging Face model repository into the \
@@ -62,6 +66,10 @@ pub enum Command {
         max_new_tokens: usize,
     },
     #[command(
+        about = "Generate a reply to a prompt on Metal and print the text as it is generated."
+    )]
+    Generate(GenerateArgs),
+    #[command(
         about = "Benchmark prefill and greedy decode on random token IDs and write report.json."
     )]
     Bench(BenchArgs),
@@ -69,6 +77,79 @@ pub enum Command {
         about = "Compare each submodule with reference activations on Metal and write eval.json."
     )]
     Eval(EvalArgs),
+}
+
+#[derive(Debug, PartialEq, Args)]
+pub struct GenerateArgs {
+    #[arg(help = "Hugging Face repository id, as owner/name.")]
+    model: ModelId,
+    #[arg(long, help = "User message.")]
+    prompt: String,
+    #[arg(long, help = "System message, placed before the user message.")]
+    system: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "system",
+        help = "Encode the prompt as is, with the BOS token, without the chat template."
+    )]
+    raw: bool,
+    #[arg(
+        long,
+        default_value_t = 256,
+        help = "Maximum number of generated tokens."
+    )]
+    max_new_tokens: usize,
+    #[command(flatten)]
+    sampling: SamplingArgs,
+}
+
+#[derive(Debug, PartialEq, Args)]
+pub struct SamplingArgs {
+    #[arg(
+        long,
+        conflicts_with_all = ["temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed"],
+        help = "Pick the most likely token at each step."
+    )]
+    greedy: bool,
+    #[arg(
+        long,
+        help = "Sampling temperature; any sampling option turns sampling on."
+    )]
+    temperature: Option<f32>,
+    #[arg(long, help = "Keep the K most likely tokens; 0 keeps all.")]
+    top_k: Option<usize>,
+    #[arg(
+        long,
+        help = "Keep the smallest set of tokens whose probability reaches P."
+    )]
+    top_p: Option<f32>,
+    #[arg(
+        long,
+        help = "Drop tokens below P times the probability of the most likely one."
+    )]
+    min_p: Option<f32>,
+    #[arg(
+        long,
+        help = "Penalty for tokens already in the prompt or the reply; 1 disables it."
+    )]
+    repetition_penalty: Option<f32>,
+    #[arg(
+        long,
+        help = "Seed of the random sampling; drawn from the clock when absent."
+    )]
+    seed: Option<u64>,
+}
+
+impl SamplingArgs {
+    fn overrides(&self) -> SamplingOverrides {
+        SamplingOverrides {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+            repetition_penalty: self.repetition_penalty,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -197,6 +278,7 @@ pub fn execute(command: Command) -> Result<(), CliError> {
             prompt_ids,
             max_new_tokens,
         } => run(|| open_device(None), &model, &prompt_ids, max_new_tokens),
+        Command::Generate(args) => generate_command(|| open_device(None), &args),
         Command::Bench(args) => bench_command(|| open_device(args.profile), &args),
         Command::Eval(args) => eval_command(|| open_device(None), &args),
     }
@@ -211,6 +293,7 @@ pub fn execute(command: Command) -> Result<(), CliError> {
         Command::Run {
             ..
         }
+        | Command::Generate(_)
         | Command::Bench(_)
         | Command::Eval(_) => {
             error!(message = "No device is available on this platform.");
@@ -377,6 +460,7 @@ mod tests {
                 | Command::Run {
                     ..
                 }
+                | Command::Generate(_)
                 | Command::Eval(_) => None,
             })
             .map_err(|e| e.kind());

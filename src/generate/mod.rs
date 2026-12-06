@@ -12,7 +12,10 @@ use std::time::{
 use half::bf16;
 use tracing::error;
 
-pub use self::config::GenerationConfig;
+pub use self::config::{
+    GenerationConfig,
+    SamplingOverrides,
+};
 pub use self::error::{
     GenerateError,
     GenerationConfigError,

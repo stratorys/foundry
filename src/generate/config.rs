@@ -23,7 +23,9 @@ const DEFAULT_TOP_P: f32 = 1.0;
 const DEFAULT_MIN_P: f32 = 0.0;
 const DEFAULT_REPETITION_PENALTY: f32 = 1.0;
 
-#[derive(Debug, Clone, PartialEq)]
+// A missing generation_config.json behaves like the default: greedy, without
+// stop IDs.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GenerationConfig {
     eos_token_id: Option<Vec<u32>>,
     do_sample: bool,
@@ -32,6 +34,21 @@ pub struct GenerationConfig {
     top_p: Option<f32>,
     min_p: Option<f32>,
     repetition_penalty: Option<f32>,
+}
+
+// Values given by the user, which take precedence over the file. Any given
+// value turns sampling on.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingOverrides {
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+}
+
+impl SamplingOverrides {
+    fn is_empty(&self) -> bool { *self == Self::default() }
 }
 
 #[derive(Deserialize)]
@@ -109,20 +126,27 @@ impl GenerationConfig {
 
     pub fn eos_token_id(&self) -> Option<&[u32]> { self.eos_token_id.as_deref() }
 
-    // A top_k of 0 disables top-k, as in transformers.
+    // Each value comes from the overrides, then the file, then the
+    // transformers default. A top_k of 0 disables top-k, as in transformers.
     pub fn sampling(
         &self,
+        overrides: &SamplingOverrides,
         seed: u64,
     ) -> Result<Sampling, GenerateError> {
-        if !self.do_sample {
+        if !self.do_sample && overrides.is_empty() {
             return Ok(Sampling::Greedy);
         }
         RandomSampling::new(
-            self.temperature.unwrap_or(DEFAULT_TEMPERATURE),
-            NonZeroUsize::new(self.top_k.unwrap_or(DEFAULT_TOP_K)),
-            self.top_p.unwrap_or(DEFAULT_TOP_P),
-            self.min_p.unwrap_or(DEFAULT_MIN_P),
-            self.repetition_penalty
+            overrides
+                .temperature
+                .or(self.temperature)
+                .unwrap_or(DEFAULT_TEMPERATURE),
+            NonZeroUsize::new(overrides.top_k.or(self.top_k).unwrap_or(DEFAULT_TOP_K)),
+            overrides.top_p.or(self.top_p).unwrap_or(DEFAULT_TOP_P),
+            overrides.min_p.or(self.min_p).unwrap_or(DEFAULT_MIN_P),
+            overrides
+                .repetition_penalty
+                .or(self.repetition_penalty)
                 .unwrap_or(DEFAULT_REPETITION_PENALTY),
             seed,
         )
@@ -139,6 +163,7 @@ mod tests {
         GenerationConfig,
         RandomSampling,
         Sampling,
+        SamplingOverrides,
     };
 
     #[test]
@@ -160,7 +185,7 @@ mod tests {
             "the three stop IDs"
         );
         assert_eq!(
-            config.sampling(7),
+            config.sampling(&SamplingOverrides::default(), 7),
             RandomSampling::new(0.6, NonZeroUsize::new(50), 0.9, 0.0, 1.0, 7).map(Sampling::Random),
             "temperature and top-p from the file, top-k 50 by default"
         );
@@ -176,7 +201,7 @@ mod tests {
             "one stop ID becomes a list"
         );
         assert_eq!(
-            config.sampling(0),
+            config.sampling(&SamplingOverrides::default(), 0),
             Ok(Sampling::Greedy),
             "do_sample defaults to false"
         );
@@ -188,6 +213,28 @@ mod tests {
             GenerationConfig::from_json(b"{").err(),
             Some(GenerationConfigError::Parse),
             "truncated JSON"
+        );
+    }
+
+    #[test]
+    fn overrides_take_precedence_and_turn_sampling_on() {
+        let greedy_file = GenerationConfig::from_json(br#"{ "temperature": 0.7, "top_p": 0.8 }"#)
+            .expect("the config is valid");
+        let overrides = SamplingOverrides {
+            temperature: Some(0.9),
+            ..SamplingOverrides::default()
+        };
+        assert_eq!(
+            [
+                greedy_file.sampling(&overrides, 3),
+                GenerationConfig::default().sampling(&SamplingOverrides::default(), 3),
+            ],
+            [
+                RandomSampling::new(0.9, NonZeroUsize::new(50), 0.8, 0.0, 1.0, 3)
+                    .map(Sampling::Random),
+                Ok(Sampling::Greedy),
+            ],
+            "a given temperature samples with the file top-p, no file and no option is greedy"
         );
     }
 }
