@@ -127,6 +127,8 @@ impl IncrementalDecoder<'_> {
 mod tests {
     use std::path::Path;
 
+    use hf_hub::HFClientSync;
+
     use crate::tokenizer::{
         Tokenizer,
         TokenizerError,
@@ -134,8 +136,8 @@ mod tests {
 
     #[test]
     fn byte_level_tokenizer_round_trips_and_streams_only_complete_characters() {
-        // Byte-level BPE without merges: `é` is the two bytes 0xC3 0xA9, whose
-        // byte-level symbols are `Ã` and `©`.
+        // Byte-level BPE without merges: U+00FC is the two bytes 0xC3 0xBC,
+        // whose byte-level symbols are U+00C3 and U+00BC.
         let json = r#"{
             "version": "1.0",
             "truncation": null,
@@ -164,19 +166,19 @@ mod tests {
                 "fuse_unk": false,
                 "byte_fallback": false,
                 "ignore_merges": false,
-                "vocab": { "h": 0, "i": 1, "Ã": 2, "©": 3 },
+                "vocab": { "h": 0, "i": 1, "\u00c3": 2, "\u00bc": 3 },
                 "merges": []
             }
         }"#;
         let tokenizer = Tokenizer::from_bytes(json.as_bytes()).expect("the tokenizer is valid");
         assert_eq!(
-            tokenizer.encode("hié", false),
+            tokenizer.encode("hi\u{fc}", false),
             Ok(vec![0, 1, 2, 3]),
             "one token per byte"
         );
         assert_eq!(
             tokenizer.decode(&[0, 1, 2, 3], false),
-            Ok("hié".to_owned()),
+            Ok("hi\u{fc}".to_owned()),
             "decoding gives back the text"
         );
         let mut decoder = tokenizer.incremental_decoder(false);
@@ -186,9 +188,63 @@ mod tests {
                 Ok(Some("h".to_owned())),
                 Ok(Some("i".to_owned())),
                 Ok(None),
-                Ok(Some("é".to_owned())),
+                Ok(Some("\u{fc}".to_owned())),
             ],
-            "the first byte of é is held until the second arrives"
+            "the first byte of U+00FC is held until the second arrives"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs meta-llama/Llama-3.2-3B-Instruct in the Hugging Face cache"]
+    fn llama_3_tokenizer_matches_known_ids_and_streams_the_exact_text() {
+        let directory = HFClientSync::new()
+            .expect("the Hugging Face client starts")
+            .model("meta-llama", "Llama-3.2-3B-Instruct")
+            .snapshot_download()
+            .local_files_only(true)
+            .send()
+            .expect("the model is in the Hugging Face cache");
+        let tokenizer = Tokenizer::open(&directory).expect("tokenizer.json is valid");
+        // IDs shared with tiktoken cl100k_base; 128000 is <|begin_of_text|>.
+        assert_eq!(
+            [
+                tokenizer.encode("Hello world", true),
+                tokenizer.encode("system", false),
+                tokenizer.encode("user", false),
+            ],
+            [Ok(vec![128_000, 9906, 1917]), Ok(vec![9125]), Ok(vec![882]),],
+            "BOS then known word IDs"
+        );
+        assert_eq!(
+            tokenizer.decode(&[128_006], false),
+            Ok("<|start_header_id|>".to_owned()),
+            "special tokens decode to their text when kept"
+        );
+        let text = "Lunch in Z\u{fc}rich costs 30\u{20ac}.";
+        let ids = tokenizer.encode(text, false).expect("the text encodes");
+        let mut decoder = tokenizer.incremental_decoder(false);
+        let streamed = ids
+            .iter()
+            .map(|&id| decoder.push(id))
+            .collect::<Result<Vec<Option<String>>, TokenizerError>>()
+            .expect("every token decodes");
+        assert_eq!(
+            streamed
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .collect::<String>(),
+            text,
+            "streamed chunks rebuild the exact text"
+        );
+        assert_eq!(
+            streamed
+                .iter()
+                .flatten()
+                .filter(|chunk| chunk.contains('\u{FFFD}'))
+                .count(),
+            0,
+            "no chunk holds a partial character"
         );
     }
 
