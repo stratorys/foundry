@@ -1,7 +1,6 @@
 mod error;
 mod metadata;
 mod metrics;
-mod rng;
 mod stats;
 
 use std::num::{
@@ -29,9 +28,9 @@ pub use self::metrics::{
     DecodePositionMetrics,
     Metrics,
 };
-use self::rng::SplitMix64;
 pub use self::stats::Summary;
 use self::stats::u64_to_f64;
+use crate::generate::rng::SplitMix64;
 use crate::generate::{
     Decoder,
     GenerateError,
@@ -398,7 +397,6 @@ mod tests {
         NonZeroUsize,
     };
 
-    use crate::bench::rng::SplitMix64;
     use crate::bench::{
         BenchConfig,
         BenchError,
@@ -407,6 +405,7 @@ mod tests {
         draw_inputs,
         token_ids,
     };
+    use crate::generate::rng::SplitMix64;
     use crate::models::CausalLm;
     use crate::nn::primitive::{
         Op,

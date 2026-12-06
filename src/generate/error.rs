@@ -35,4 +35,19 @@ pub enum GenerateError {
 
     #[error("Synchronizing device work failed.")]
     Synchronize,
+
+    #[error("Sampling parameters are out of range.")]
+    InvalidSampling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GenerationConfigError {
+    #[error("Reading the generation config failed.")]
+    Read,
+
+    #[error("Generation config exceeds the maximum size.")]
+    TooLarge,
+
+    #[error("Generation config is not valid JSON.")]
+    Parse,
 }

@@ -1,4 +1,7 @@
+mod config;
 mod error;
+pub mod rng;
+mod sampling;
 
 use std::num::NonZeroUsize;
 use std::time::{
@@ -6,9 +9,20 @@ use std::time::{
     Instant,
 };
 
+use half::bf16;
 use tracing::error;
 
-pub use self::error::GenerateError;
+pub use self::config::GenerationConfig;
+pub use self::error::{
+    GenerateError,
+    GenerationConfigError,
+};
+use self::rng::SplitMix64;
+pub use self::sampling::{
+    RandomSampling,
+    Sampling,
+    sample_token,
+};
 use crate::models::CausalLm;
 use crate::nn::{
     DType,
@@ -42,12 +56,16 @@ pub struct Decoder<'run, D: Device, M: CausalLm<D>> {
     batch_size: NonZeroUsize,
 }
 
+// `on_step` receives the tokens of each step, one per sequence, as soon as
+// they are selected.
 pub fn generate<D: Device, M: CausalLm<D>>(
     device: &mut D,
     model: &M,
     prompts: &[&[u32]],
     max_new_tokens: usize,
     eos_token_id: &[u32],
+    sampling: &Sampling,
+    mut on_step: impl FnMut(&[u32]),
 ) -> Result<Generation, GenerateError> {
     let (batch_size, prompt_len) = batch_dims(prompts)?;
     if max_new_tokens == 0 {
@@ -58,8 +76,19 @@ pub fn generate<D: Device, M: CausalLm<D>>(
         });
     }
     let mut decoder = Decoder::new(device, model, batch_size)?;
+    let mut rng = SplitMix64::new(match sampling {
+        Sampling::Greedy => 0,
+        Sampling::Random(random) => random.seed(),
+    });
     let prefill_start = Instant::now();
-    let mut tokens = decoder.step(&prompts.concat(), 0)?;
+    let logits = decoder.forward_logits(&prompts.concat(), 0)?;
+    let mut tokens = decoder.select_tokens(
+        &logits,
+        sampling,
+        &histories(sampling, prompts, &[]),
+        &mut rng,
+    )?;
+    on_step(&tokens);
     let mut generation = Generation {
         token_ids: tokens.iter().map(|&token| vec![token]).collect(),
         prefill: prefill_start.elapsed(),
@@ -75,8 +104,15 @@ pub fn generate<D: Device, M: CausalLm<D>>(
             break;
         }
         let step_start = Instant::now();
-        tokens = decoder.step(&tokens, past_seen_tokens)?;
+        let logits = decoder.forward_logits(&tokens, past_seen_tokens)?;
+        tokens = decoder.select_tokens(
+            &logits,
+            sampling,
+            &histories(sampling, prompts, &generation.token_ids),
+            &mut rng,
+        )?;
         generation.decode_steps.push(step_start.elapsed());
+        on_step(&tokens);
         generation.token_ids = extend_rows(generation.token_ids, &tokens, eos_token_id);
         past_seen_tokens = past_seen_tokens.checked_add(1).ok_or_else(|| {
             error!(
@@ -189,6 +225,48 @@ impl<'run, D: Device, M: CausalLm<D>> Decoder<'run, D, M> {
             .map_err(|error| tensor_from_bytes_error(&error))
     }
 
+    pub(crate) fn select_tokens(
+        &mut self,
+        logits: &Tensor<D>,
+        sampling: &Sampling,
+        histories: &[Vec<u32>],
+        rng: &mut SplitMix64,
+    ) -> Result<Vec<u32>, GenerateError> {
+        match sampling {
+            Sampling::Greedy => self.next_tokens(logits),
+            Sampling::Random(random) => self.sample_tokens(logits, random, histories, rng),
+        }
+    }
+
+    // Reads the last-position logits, `[batch, 1, vocab]`, to the host.
+    fn sample_tokens(
+        &mut self,
+        logits: &Tensor<D>,
+        sampling: &RandomSampling,
+        histories: &[Vec<u32>],
+        rng: &mut SplitMix64,
+    ) -> Result<Vec<u32>, GenerateError> {
+        let bytes = logits
+            .contiguous(self.device)
+            .and_then(|logits| logits.to_bytes(self.device))
+            .map_err(|error| {
+                error!(message = "Reading the logits failed.", %error);
+                GenerateError::Logits
+            })?;
+        let values = logits_to_f32(logits.dtype(), &bytes)?;
+        let vocab_size = step_seq_len(values.len(), self.batch_size)?;
+        values
+            .chunks(vocab_size.max(1))
+            .zip(histories)
+            .map(|(row, history)| {
+                sample_token(row, history, sampling, rng).ok_or_else(|| {
+                    error!(message = "No token has a finite logit.", vocab_size);
+                    GenerateError::NextToken
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn next_tokens(
         &mut self,
         logits: &Tensor<D>,
@@ -255,6 +333,62 @@ fn decode_token_ids(
         return Err(GenerateError::TokenBytes);
     }
     Ok(tokens.iter().copied().map(u32::from_le_bytes).collect())
+}
+
+// Prompt then generated tokens of each sequence, read only by the repetition
+// penalty of random sampling.
+fn histories(
+    sampling: &Sampling,
+    prompts: &[&[u32]],
+    rows: &[Vec<u32>],
+) -> Vec<Vec<u32>> {
+    match sampling {
+        Sampling::Greedy => Vec::new(),
+        Sampling::Random(_) => prompts
+            .iter()
+            .enumerate()
+            .map(|(index, prompt)| {
+                let generated = rows.get(index).map_or(&[][..], Vec::as_slice);
+                [*prompt, generated].concat()
+            })
+            .collect(),
+    }
+}
+
+fn logits_to_f32(
+    dtype: DType,
+    bytes: &[u8],
+) -> Result<Vec<f32>, GenerateError> {
+    let decode_error = || {
+        error!(
+            message = "Logits cannot be read as f32.",
+            ?dtype,
+            bytes = bytes.len()
+        );
+        GenerateError::Logits
+    };
+    match dtype {
+        DType::BF16 => {
+            let (elements, remainder) = bytes.as_chunks::<2>();
+            remainder
+                .is_empty()
+                .then(|| {
+                    elements
+                        .iter()
+                        .map(|&element| bf16::from_le_bytes(element).to_f32())
+                        .collect()
+                })
+                .ok_or_else(decode_error)
+        }
+        DType::F32 => {
+            let (elements, remainder) = bytes.as_chunks::<4>();
+            remainder
+                .is_empty()
+                .then(|| elements.iter().copied().map(f32::from_le_bytes).collect())
+                .ok_or_else(decode_error)
+        }
+        DType::U32 => Err(decode_error()),
+    }
 }
 
 fn is_stopped(

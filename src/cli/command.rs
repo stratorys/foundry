@@ -35,7 +35,10 @@ use foundry::eval::{
     max_cache_len,
     read_reference,
 };
-use foundry::generate::generate;
+use foundry::generate::{
+    Sampling,
+    generate,
+};
 use foundry::models::llama::{
     LlamaConfig,
     LlamaForCausalLm,
@@ -119,6 +122,8 @@ pub fn run<D: Device>(
         &[prompt_ids],
         max_new_tokens,
         config.eos_token_id(),
+        &Sampling::Greedy,
+        |_| {},
     )
     .map_err(|error| {
         error!(message = "Generation failed.", %model, %error);
