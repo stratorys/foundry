@@ -1,3 +1,4 @@
+mod chat;
 mod command;
 mod error;
 mod text;
@@ -19,6 +20,8 @@ use foundry::metal::MetalDevice;
 use foundry::nn::ProfileMode;
 use tracing::error;
 
+#[cfg(target_os = "macos")]
+use self::chat::chat_command;
 use self::command::download;
 #[cfg(target_os = "macos")]
 use self::command::{
@@ -70,6 +73,10 @@ pub enum Command {
     )]
     Generate(GenerateArgs),
     #[command(
+        about = "Chat with a model on Metal; /reset starts over, /exit or end of input quits."
+    )]
+    Chat(ChatArgs),
+    #[command(
         about = "Benchmark prefill and greedy decode on random token IDs and write report.json."
     )]
     Bench(BenchArgs),
@@ -97,6 +104,28 @@ pub struct GenerateArgs {
         long,
         default_value_t = 256,
         help = "Maximum number of generated tokens."
+    )]
+    max_new_tokens: usize,
+    #[command(flatten)]
+    sampling: SamplingArgs,
+}
+
+#[derive(Debug, PartialEq, Args)]
+pub struct ChatArgs {
+    #[arg(help = "Hugging Face repository id, as owner/name.")]
+    model: ModelId,
+    #[arg(long, help = "System message, placed before the conversation.")]
+    system: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 4096,
+        help = "Tokens kept in the key-value cache, capped by the model context length."
+    )]
+    max_context: usize,
+    #[arg(
+        long,
+        default_value_t = 1024,
+        help = "Maximum number of generated tokens per reply."
     )]
     max_new_tokens: usize,
     #[command(flatten)]
@@ -279,6 +308,7 @@ pub fn execute(command: Command) -> Result<(), CliError> {
             max_new_tokens,
         } => run(|| open_device(None), &model, &prompt_ids, max_new_tokens),
         Command::Generate(args) => generate_command(|| open_device(None), &args),
+        Command::Chat(args) => chat_command(|| open_device(None), &args),
         Command::Bench(args) => bench_command(|| open_device(args.profile), &args),
         Command::Eval(args) => eval_command(|| open_device(None), &args),
     }
@@ -294,6 +324,7 @@ pub fn execute(command: Command) -> Result<(), CliError> {
             ..
         }
         | Command::Generate(_)
+        | Command::Chat(_)
         | Command::Bench(_)
         | Command::Eval(_) => {
             error!(message = "No device is available on this platform.");
@@ -461,6 +492,7 @@ mod tests {
                     ..
                 }
                 | Command::Generate(_)
+                | Command::Chat(_)
                 | Command::Eval(_) => None,
             })
             .map_err(|e| e.kind());

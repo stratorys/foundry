@@ -38,6 +38,9 @@ pub enum GenerateError {
 
     #[error("Sampling parameters are out of range.")]
     InvalidSampling,
+
+    #[error("Prompt leaves no room in the cache for a new token.")]
+    ContextFull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

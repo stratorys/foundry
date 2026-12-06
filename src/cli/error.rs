@@ -86,4 +86,7 @@ pub enum CliError {
 
     #[error("Prompt and generated tokens exceed the model context length.")]
     ContextTooLong,
+
+    #[error("Reading the input failed.")]
+    Input,
 }

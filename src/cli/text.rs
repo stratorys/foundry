@@ -162,7 +162,7 @@ fn messages(
         .collect()
 }
 
-fn sampling(
+pub(super) fn sampling(
     args: &SamplingArgs,
     generation_config: &GenerationConfig,
 ) -> Result<Sampling, CliError> {
@@ -190,7 +190,7 @@ fn clock_seed() -> u64 {
         })
 }
 
-fn now() -> Result<DateTime<Utc>, CliError> {
+pub(super) fn now() -> Result<DateTime<Utc>, CliError> {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| {
@@ -206,7 +206,7 @@ fn now() -> Result<DateTime<Utc>, CliError> {
         })
 }
 
-fn stream_token(
+pub(super) fn stream_token(
     decoder: &mut IncrementalDecoder<'_>,
     out: &mut impl Write,
     token: u32,
@@ -223,7 +223,7 @@ fn stream_token(
         .map_err(output_error)
 }
 
-fn output_error(error: std::io::Error) -> CliError {
+pub(super) fn output_error(error: std::io::Error) -> CliError {
     error!(message = "Writing the generated text to stdout failed.", %error);
     CliError::Output
 }

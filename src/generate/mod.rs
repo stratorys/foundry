@@ -2,6 +2,7 @@ mod config;
 mod error;
 pub mod rng;
 mod sampling;
+mod session;
 
 use std::num::NonZeroUsize;
 use std::time::{
@@ -25,6 +26,10 @@ pub use self::sampling::{
     RandomSampling,
     Sampling,
     sample_token,
+};
+pub use self::session::{
+    Session,
+    Turn,
 };
 use crate::models::CausalLm;
 use crate::nn::{
