@@ -18,6 +18,13 @@ use crate::nn::{
 };
 
 pub const MATMUL_TILE: usize = 16;
+// Single-row matmul: each threadgroup holds GEMV_SIMDGROUPS simdgroups of
+// GEMV_SIMD_WIDTH lanes, each simdgroup computes GEMV_COLS outputs, and each
+// lane loads GEMV_VECTOR consecutive elements at a time.
+pub const GEMV_SIMD_WIDTH: usize = 32;
+pub const GEMV_SIMDGROUPS: usize = 8;
+pub const GEMV_COLS: usize = 4;
+pub const GEMV_VECTOR: usize = 8;
 
 #[repr(C)]
 pub struct StridedArgs {
@@ -237,6 +244,38 @@ impl MatmulDispatch {
             grid,
         })
     }
+
+    pub fn gemv(geometry: &MatmulGeometry) -> Result<Self, MetalError> {
+        Ok(Self {
+            grid: MTLSize {
+                width: geometry
+                    .n
+                    .div_ceil(GEMV_SIMDGROUPS.saturating_mul(GEMV_COLS)),
+                height: 1,
+                depth: geometry.batch.numel(),
+            },
+            ..Self::new(geometry)?
+        })
+    }
+}
+
+/// The GEMV kernel reads one row of `lhs` and each column of `rhs` as runs of
+/// `GEMV_VECTOR` consecutive elements, so both must be contiguous along `k`
+/// and every run must start at a multiple of `GEMV_VECTOR` elements.
+pub fn is_gemv_ready(geometry: &MatmulGeometry) -> bool {
+    let is_aligned = |value: usize| value.is_multiple_of(GEMV_VECTOR);
+    let lhs = &geometry.lhs;
+    let rhs = &geometry.rhs;
+    geometry.m == 1
+        && geometry.k > 0
+        && is_aligned(geometry.k)
+        && lhs.col_stride == 1
+        && rhs.row_stride == 1
+        && is_aligned(lhs.offset)
+        && is_aligned(rhs.offset)
+        && is_aligned(rhs.col_stride)
+        && lhs.batch_strides.iter().copied().all(is_aligned)
+        && rhs.batch_strides.iter().copied().all(is_aligned)
 }
 
 pub fn is_matmul_ready(
@@ -290,6 +329,7 @@ mod tests {
     use crate::backends::metal::args::{
         MatmulGeometry,
         MatrixLayout,
+        is_gemv_ready,
         slice_offset,
     };
     use crate::nn::{
@@ -325,6 +365,81 @@ mod tests {
             .map(|geometry| geometry.profile_key()),
             Some("matmul b24 m1 k128 n512".to_owned()),
             "batch dims are multiplied"
+        );
+    }
+
+    #[test]
+    fn gemv_needs_one_row_and_aligned_runs_contiguous_along_k() {
+        let layout =
+            |dims: &[usize]| Layout::contiguous(Shape::try_from(dims).expect("valid shape"));
+        let transposed = |dims: &[usize]| layout(dims).permute(&[1, 0]).expect("valid permutation");
+        struct LhsRhsExpectedCase {
+            name: &'static str,
+            lhs: Layout,
+            rhs: Layout,
+            expected: bool,
+        }
+        [
+            LhsRhsExpectedCase {
+                name: "x . W^T with k a multiple of 8",
+                lhs: layout(&[1, 16]),
+                rhs: transposed(&[5, 16]),
+                expected: true,
+            },
+            LhsRhsExpectedCase {
+                name: "two rows",
+                lhs: layout(&[2, 16]),
+                rhs: transposed(&[5, 16]),
+                expected: false,
+            },
+            LhsRhsExpectedCase {
+                name: "k not a multiple of 8",
+                lhs: layout(&[1, 12]),
+                rhs: transposed(&[5, 12]),
+                expected: false,
+            },
+            LhsRhsExpectedCase {
+                name: "row-major rhs, strided along k",
+                lhs: layout(&[1, 16]),
+                rhs: layout(&[16, 5]),
+                expected: false,
+            },
+            LhsRhsExpectedCase {
+                name: "lhs starting off a multiple of 8",
+                lhs: layout(&[1, 20]).narrow(1, 4, 16).expect("valid narrow"),
+                rhs: transposed(&[5, 16]),
+                expected: false,
+            },
+            LhsRhsExpectedCase {
+                name: "rhs columns narrowed along k",
+                lhs: layout(&[1, 16]),
+                rhs: transposed(&[5, 24]).narrow(0, 0, 16).expect("valid narrow"),
+                expected: true,
+            },
+            LhsRhsExpectedCase {
+                name: "lhs strided along k",
+                lhs: layout(&[16, 2])
+                    .narrow(1, 0, 1)
+                    .and_then(|column| column.permute(&[1, 0]))
+                    .expect("valid views"),
+                rhs: transposed(&[5, 16]),
+                expected: false,
+            },
+        ]
+        .into_iter()
+        .for_each(
+            |LhsRhsExpectedCase {
+                 name,
+                 lhs,
+                 rhs,
+                 expected,
+             }| {
+                assert_eq!(
+                    MatmulGeometry::of(&lhs, &rhs).map(|geometry| is_gemv_ready(&geometry)),
+                    Some(expected),
+                    "{name}"
+                );
+            },
         );
     }
 

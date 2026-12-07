@@ -23,6 +23,10 @@ use objc2_metal::{
 use tracing::error;
 
 use self::args::{
+    GEMV_COLS,
+    GEMV_SIMD_WIDTH,
+    GEMV_SIMDGROUPS,
+    GEMV_VECTOR,
     IndexSelectArgs,
     MATMUL_TILE,
     MatmulDispatch,
@@ -30,6 +34,7 @@ use self::args::{
     MatrixLayout,
     ReduceArgs,
     StridedArgs,
+    is_gemv_ready,
     is_matmul_ready,
     slice_offset,
 };
@@ -113,6 +118,10 @@ impl MetalDevice {
             ("MAX_RANK", MAX_RANK),
             ("REDUCE_THREADS", REDUCE_THREADS),
             ("MATMUL_TILE", MATMUL_TILE),
+            ("GEMV_SIMD_WIDTH", GEMV_SIMD_WIDTH),
+            ("GEMV_SIMDGROUPS", GEMV_SIMDGROUPS),
+            ("GEMV_COLS", GEMV_COLS),
+            ("GEMV_VECTOR", GEMV_VECTOR),
         ]
         .map(|(name, value)| format!("#define {name} {value}\n"))
         .concat();
@@ -460,21 +469,39 @@ impl MetalDevice {
         // copied operand is addressed through its contiguous layout.
         let geometry = MatmulGeometry::of(lhs.layout, rhs.layout)
             .ok_or_else(|| invalid_operation(Op::Matmul))?;
-        let dispatch = MatmulDispatch::new(&geometry)?;
-        // The output holds `batch * m * n` elements, and the kernel writes
-        // only inside `[m, n]` of each batch.
-        self.dispatch_as(
-            || geometry.profile_key(),
-            Kernel::float("matmul", dtype)?,
-            &[lhs.storage, rhs.storage, &output],
-            &[KernelArgs::Matmul(&dispatch.args)],
-            Grid::Groups {
-                grid: dispatch.grid,
-                group: MTLSize {
+        let (kernel, dispatch, group) = if is_gemv_ready(&geometry) {
+            (
+                "matmul_gemv",
+                MatmulDispatch::gemv(&geometry)?,
+                MTLSize {
+                    width: GEMV_SIMD_WIDTH.saturating_mul(GEMV_SIMDGROUPS),
+                    height: 1,
+                    depth: 1,
+                },
+            )
+        } else {
+            (
+                "matmul",
+                MatmulDispatch::new(&geometry)?,
+                MTLSize {
                     width: MATMUL_TILE,
                     height: MATMUL_TILE,
                     depth: 1,
                 },
+            )
+        };
+        // The output holds `batch * m * n` elements, and each kernel writes
+        // only inside `[m, n]` of each batch. The GEMV kernel reads runs of
+        // `GEMV_VECTOR` elements only where `is_gemv_ready` checked that
+        // they are contiguous, aligned and inside `k`.
+        self.dispatch_as(
+            || geometry.profile_key(),
+            Kernel::float(kernel, dtype)?,
+            &[lhs.storage, rhs.storage, &output],
+            &[KernelArgs::Matmul(&dispatch.args)],
+            Grid::Groups {
+                grid: dispatch.grid,
+                group,
             },
         )?;
         Ok(output)
@@ -747,6 +774,7 @@ mod tests {
     use crate::backends::metal::MetalDevice;
     use crate::backends::metal::args::{
         MatmulGeometry,
+        is_gemv_ready,
         is_matmul_ready,
     };
     use crate::nn::{
@@ -2233,6 +2261,124 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn single_row_matmul_with_transposed_weights_uses_gemv_for_each_float_dtype() {
+        // k spans two strides of the 32 lanes times 8 elements, and n leaves
+        // a partial threadgroup and a partial simdgroup. Each output column
+        // selects one input element, whose value is its index modulo 32 plus 1,
+        // exact in bf16.
+        let (k, n) = (264_usize, 37_usize);
+        let x: Vec<f32> = (0..k)
+            .map(|index| f32::from(u8::try_from(index % 32 + 1).expect("small value")))
+            .collect();
+        let selected = |col: usize| col * 7 % k;
+        let weight: Vec<f32> = (0..n)
+            .flat_map(|col| (0..k).map(move |index| if index == selected(col) { 1.0 } else { 0.0 }))
+            .collect();
+        let expected: Vec<f32> = (0..n)
+            .map(|col| f32::from(u8::try_from(selected(col) % 32 + 1).expect("small value")))
+            .collect();
+        let mut device = MetalDevice::new().expect("a Metal device is available");
+        [DType::F32, DType::BF16].into_iter().for_each(|dtype| {
+            let [x, weight] = [(&x, [1, k]), (&weight, [n, k])].map(|(values, dims)| {
+                Tensor::from_bytes(
+                    &mut device,
+                    &values
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                    DType::F32,
+                    Shape::try_from(dims).expect("the shape is valid"),
+                )
+                .expect("from_bytes succeeds")
+                .to_dtype(&mut device, dtype)
+                .expect("to_dtype succeeds")
+            });
+            let weight_transposed = weight.permute(&[1, 0]).expect("the permutation is valid");
+            assert_eq!(
+                MatmulGeometry::of(x.layout(), weight_transposed.layout())
+                    .map(|geometry| is_gemv_ready(&geometry)),
+                Some(true),
+                "x . W^T runs the GEMV kernel"
+            );
+            let actual: Vec<f32> = x
+                .matmul(&mut device, &weight_transposed)
+                .expect("the matmul succeeds")
+                .to_dtype(&mut device, DType::F32)
+                .expect("to_dtype succeeds")
+                .to_bytes(&mut device)
+                .expect("to_bytes succeeds")
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "{dtype:?} output selects one input per column"
+            );
+        });
+    }
+
+    #[test]
+    fn batched_single_row_matmul_with_broadcast_weights_uses_gemv() {
+        let mut device = MetalDevice::new().expect("a Metal device is available");
+        [DType::F32, DType::BF16].into_iter().for_each(|dtype| {
+            let ones = [1.0_f32; 16];
+            let twos = [2.0_f32; 16];
+            let alternating: [f32; 16] =
+                std::array::from_fn(|index| if index % 2 == 0 { 1.0 } else { 0.0 });
+            let minus_ones = [-1.0_f32; 16];
+            let [x, weight] = [
+                ([ones, twos].concat(), vec![2, 1, 16]),
+                ([ones, alternating, minus_ones].concat(), vec![3, 16]),
+            ]
+            .map(|(values, dims)| {
+                Tensor::from_bytes(
+                    &mut device,
+                    &values
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                    DType::F32,
+                    Shape::try_from(dims.as_slice()).expect("the shape is valid"),
+                )
+                .expect("from_bytes succeeds")
+                .to_dtype(&mut device, dtype)
+                .expect("to_dtype succeeds")
+            });
+            let weight = weight
+                .permute(&[1, 0])
+                .and_then(|weight| {
+                    weight.expand(Shape::try_from([2, 16, 3]).expect("the shape is valid"))
+                })
+                .expect("the views are valid");
+            assert_eq!(
+                MatmulGeometry::of(x.layout(), weight.layout())
+                    .map(|geometry| is_gemv_ready(&geometry)),
+                Some(true),
+                "a weight broadcast over the batch runs the GEMV kernel"
+            );
+            let actual: Vec<f32> = x
+                .matmul(&mut device, &weight)
+                .expect("the matmul succeeds")
+                .to_dtype(&mut device, DType::F32)
+                .expect("to_dtype succeeds")
+                .to_bytes(&mut device)
+                .expect("to_bytes succeeds")
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| f32::from_le_bytes(chunk))
+                .collect();
+            assert_eq!(
+                actual,
+                vec![16.0, 8.0, -16.0, 32.0, 16.0, -32.0],
+                "{dtype:?} row sums of ones, alternating ones and minus ones, then doubled"
+            );
+        });
     }
 
     #[test]
