@@ -28,13 +28,11 @@ pub enum CliError {
     #[error("Writing the token IDs to stdout failed.")]
     Output,
 
-    #[cfg(target_os = "macos")]
-    #[error("Creating the Metal device failed.")]
+    #[error("Creating the device failed.")]
     Device,
 
-    #[cfg(not(target_os = "macos"))]
-    #[error("No device is available on this platform.")]
-    DeviceUnavailable,
+    #[error("No backend is compiled in.")]
+    NoBackend,
 
     #[error("Loading the model failed.")]
     Load,

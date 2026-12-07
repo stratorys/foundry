@@ -17,8 +17,8 @@ Run both test commands below, one at a time. The memory test samples device-wide
 allocations, so it runs in a separate process without concurrent Metal tests.
 
 ```sh
-cargo +nightly test --locked -- --skip metal::tests::memory_peaks_reset_per_run_and_preserve_resident_allocations
-cargo +nightly test --locked --lib metal::tests::memory_peaks_reset_per_run_and_preserve_resident_allocations -- --exact
+cargo +nightly test --locked -- --skip backends::metal::tests::memory_peaks_reset_per_run_and_preserve_resident_allocations
+cargo +nightly test --locked --lib backends::metal::tests::memory_peaks_reset_per_run_and_preserve_resident_allocations -- --exact
 ```
 
 ## Profiles

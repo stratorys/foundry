@@ -3,7 +3,7 @@ use std::array;
 use objc2_metal::MTLSize;
 use tracing::error;
 
-use crate::metal::error::{
+use crate::backends::metal::error::{
     MetalError,
     invalid_operation,
 };
@@ -287,7 +287,7 @@ fn padded_u32(values: &[usize]) -> Result<[u32; MAX_RANK], MetalError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::metal::args::{
+    use crate::backends::metal::args::{
         MatmulGeometry,
         MatrixLayout,
         slice_offset,

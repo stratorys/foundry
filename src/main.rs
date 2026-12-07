@@ -1,7 +1,3 @@
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(dead_code, reason = "no device on this platform")
-)]
 mod cli;
 
 use std::process::ExitCode;
@@ -33,7 +29,7 @@ fn main() -> ExitCode {
                 .with_default(Level::WARN),
         )
         .init();
-    match execute(Cli::parse().command) {
+    match execute(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(message = "Command failed.", %error);

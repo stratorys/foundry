@@ -67,7 +67,6 @@ use crate::cli::{
     ModelId,
 };
 
-const DEVICE: &str = "metal";
 const BENCH_REPORT_FILE: &str = "report.json";
 const EVAL_REPORT_FILE: &str = "eval.json";
 const HUB_URL: &str = "https://huggingface.co";
@@ -97,6 +96,7 @@ struct EvalRecord {
 
 pub fn run<D: Device>(
     open_device: impl FnOnce() -> Result<D, CliError>,
+    backend: &str,
     model: &ModelId,
     prompt_ids: &[u32],
     max_new_tokens: usize,
@@ -132,7 +132,7 @@ pub fn run<D: Device>(
     let token_ids = generation.token_ids.concat();
     info!(
         message = "Generated tokens.",
-        device = DEVICE,
+        device = backend,
         prompt_tokens = prompt_ids.len(),
         generated_tokens = token_ids.len(),
         prefill_ms = %generation.prefill.as_millis(),
@@ -147,12 +147,13 @@ pub fn run<D: Device>(
 
 pub fn bench_command<D: Device>(
     open_device: impl FnOnce() -> Result<D, CliError>,
+    backend: &str,
     args: &BenchArgs,
 ) -> Result<(), CliError> {
     let test_time = test_time()?;
     let git_commit = read_git_commit();
     let (config, weights) = open_snapshot(&args.model)?;
-    let metadata = metadata(&args.model, &weights, test_time, git_commit)?;
+    let metadata = metadata(&args.model, backend, &weights, test_time, git_commit)?;
     let vocab_size = vocab_size(&config)?;
     let bench_config = BenchConfig {
         prompt_token_count: args.prompt_tokens,
@@ -208,7 +209,7 @@ pub fn bench_command<D: Device>(
     let report_path = write_report(&args.out, BENCH_REPORT_FILE, &record)?;
     info!(
         message = "Benchmarked the model.",
-        device = DEVICE,
+        device = backend,
         device_name = %record.metadata.device_name,
         git_commit = ?record.metadata.git_commit,
         first_token_ms = ?record.report.metrics.first_token_ns.map(|s| s.mean / 1e6),
@@ -231,6 +232,7 @@ pub fn bench_command<D: Device>(
 
 pub fn eval_command<D: Device>(
     open_device: impl FnOnce() -> Result<D, CliError>,
+    backend: &str,
     args: &EvalArgs,
 ) -> Result<(), CliError> {
     let test_time = test_time()?;
@@ -272,7 +274,7 @@ pub fn eval_command<D: Device>(
         .iter()
         .flat_map(|reference| &reference.generation.prompts)
         .try_for_each(|prompt| check_token_ids(&prompt.prompt_ids, vocab_size))?;
-    let metadata = metadata(&args.model, &weights, test_time, git_commit)?;
+    let metadata = metadata(&args.model, backend, &weights, test_time, git_commit)?;
     let mut device = open_device()?;
     let device_name = device.device_name();
     info!(message = "Selected the device.", %device_name);
@@ -317,7 +319,7 @@ pub fn eval_command<D: Device>(
         .collect();
     info!(
         message = "Evaluated the model against the references.",
-        device = DEVICE,
+        device = backend,
         device_name = %record.metadata.device_name,
         reference_count = record.references.len(),
         ?failed_engines,
@@ -481,6 +483,7 @@ pub(super) fn load_llama<D: Device>(
 
 fn metadata(
     model: &ModelId,
+    backend: &str,
     weights: &Weights,
     test_time: String,
     git_commit: Option<String>,
@@ -492,7 +495,7 @@ fn metadata(
     Ok(Metadata {
         git_commit,
         test_time,
-        device: DEVICE.to_owned(),
+        device: backend.to_owned(),
         device_name: String::new(),
         model_id: model.to_string(),
         model_bytes: weights.nbytes().map_err(size_error)?,

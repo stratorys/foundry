@@ -10,7 +10,7 @@ use objc2_metal::{
 };
 use tracing::error;
 
-use crate::metal::{
+use crate::backends::metal::{
     CommandBuffer,
     ComputeEncoder,
     MetalError,

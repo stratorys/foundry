@@ -13,25 +13,29 @@ use clap::{
     Parser,
     Subcommand,
 };
+use foundry::backends::{
+    Backend,
+    BackendError,
+    DeviceTask,
+    run_on,
+};
 use foundry::bench::TimingScope;
 use foundry::generate::SamplingOverrides;
-#[cfg(target_os = "macos")]
-use foundry::metal::MetalDevice;
-use foundry::nn::ProfileMode;
+use foundry::nn::{
+    Device,
+    ProfileMode,
+};
 use tracing::error;
 
-#[cfg(target_os = "macos")]
 use self::chat::chat_command;
-use self::command::download;
-#[cfg(target_os = "macos")]
 use self::command::{
     bench_command,
+    download,
     eval_command,
     run,
 };
 pub use self::error::CliError;
 use self::error::ModelIdError;
-#[cfg(target_os = "macos")]
 use self::text::generate_command;
 
 #[derive(Parser)]
@@ -39,6 +43,12 @@ use self::text::generate_command;
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+    #[arg(
+        long,
+        global = true,
+        help = "Device backend, among those compiled in; defaults to the first one."
+    )]
+    pub device: Option<Backend>,
 }
 
 #[derive(Debug, PartialEq, Subcommand)]
@@ -52,8 +62,8 @@ pub enum Command {
         model: ModelId,
     },
     #[command(
-        about = "Generate token IDs greedily from prompt token IDs on Metal and print them as \
-                 JSON."
+        about = "Generate token IDs greedily from prompt token IDs on the selected device and \
+                 print them as JSON."
     )]
     Run {
         #[arg(long, help = "Hugging Face repository id, as owner/name.")]
@@ -69,11 +79,13 @@ pub enum Command {
         max_new_tokens: usize,
     },
     #[command(
-        about = "Generate a reply to a prompt on Metal and print the text as it is generated."
+        about = "Generate a reply to a prompt on the selected device and print the text as it is \
+                 generated."
     )]
     Generate(GenerateArgs),
     #[command(
-        about = "Chat with a model on Metal; /reset starts over, /exit or end of input quits."
+        about = "Chat with a model on the selected device; /reset starts over, /exit or end of \
+                 input quits."
     )]
     Chat(ChatArgs),
     #[command(
@@ -81,7 +93,8 @@ pub enum Command {
     )]
     Bench(BenchArgs),
     #[command(
-        about = "Compare each submodule with reference activations on Metal and write eval.json."
+        about = "Compare each submodule with reference activations on the selected device and \
+                 write eval.json."
     )]
     Eval(EvalArgs),
 }
@@ -288,47 +301,53 @@ impl fmt::Display for ModelId {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn execute(command: Command) -> Result<(), CliError> {
-    let open_device = |profile: Option<ProfileMode>| {
-        profile
-            .map_or_else(MetalDevice::new, MetalDevice::profiled)
-            .map_err(|error| {
-                error!(message = "Creating the Metal device failed.", %error);
-                CliError::Device
-            })
-    };
-    match command {
-        Command::Download {
-            model,
-        } => download(&model),
-        Command::Run {
-            model,
-            prompt_ids,
-            max_new_tokens,
-        } => run(|| open_device(None), &model, &prompt_ids, max_new_tokens),
-        Command::Generate(args) => generate_command(|| open_device(None), &args),
-        Command::Chat(args) => chat_command(|| open_device(None), &args),
-        Command::Bench(args) => bench_command(|| open_device(args.profile), &args),
-        Command::Eval(args) => eval_command(|| open_device(None), &args),
+pub fn execute(cli: Cli) -> Result<(), CliError> {
+    if let Command::Download {
+        model,
+    } = &cli.command
+    {
+        return download(model);
     }
+    let backend = cli
+        .device
+        .or_else(Backend::default_compiled)
+        .ok_or_else(|| {
+            error!(message = "No backend is compiled in.");
+            CliError::NoBackend
+        })?;
+    run_on(backend, CommandTask(cli.command))
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn execute(command: Command) -> Result<(), CliError> {
-    match command {
-        Command::Download {
-            model,
-        } => download(&model),
-        Command::Run {
-            ..
-        }
-        | Command::Generate(_)
-        | Command::Chat(_)
-        | Command::Bench(_)
-        | Command::Eval(_) => {
-            error!(message = "No device is available on this platform.");
-            Err(CliError::DeviceUnavailable)
+struct CommandTask(Command);
+
+impl DeviceTask for CommandTask {
+    type Output = Result<(), CliError>;
+
+    fn run<D: Device>(
+        self,
+        backend: Backend,
+        open_device: impl FnOnce(Option<ProfileMode>) -> Result<D, BackendError>,
+    ) -> Self::Output {
+        let open = |profile| {
+            open_device(profile).map_err(|error| {
+                error!(message = "Creating the device failed.", %backend, %error);
+                CliError::Device
+            })
+        };
+        let device = backend.name();
+        match self.0 {
+            Command::Download {
+                model,
+            } => download(&model),
+            Command::Run {
+                model,
+                prompt_ids,
+                max_new_tokens,
+            } => run(|| open(None), device, &model, &prompt_ids, max_new_tokens),
+            Command::Generate(args) => generate_command(|| open(None), device, &args),
+            Command::Chat(args) => chat_command(|| open(None), &args),
+            Command::Bench(args) => bench_command(|| open(args.profile), device, &args),
+            Command::Eval(args) => eval_command(|| open(None), device, &args),
         }
     }
 }

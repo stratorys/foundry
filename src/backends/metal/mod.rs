@@ -744,8 +744,8 @@ mod tests {
     };
     use std::time::Instant;
 
-    use crate::metal::MetalDevice;
-    use crate::metal::args::{
+    use crate::backends::metal::MetalDevice;
+    use crate::backends::metal::args::{
         MatmulGeometry,
         is_matmul_ready,
     };

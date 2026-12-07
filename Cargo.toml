@@ -23,6 +23,10 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "ansi"] }
 
+[features]
+default = ["metal"]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
 [lints.rust]
 warnings = "deny"
 
@@ -49,9 +53,9 @@ as_conversions = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLResource", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLLibrary", "MTLAllocation", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLTypes", "objc2-core-foundation"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"], optional = true }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLResource", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLLibrary", "MTLAllocation", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLTypes", "objc2-core-foundation"], optional = true }
 
 [profile.dev]
 debug = "line-tables-only"

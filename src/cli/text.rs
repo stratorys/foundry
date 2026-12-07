@@ -41,10 +41,9 @@ use crate::cli::{
     SamplingArgs,
 };
 
-const DEVICE: &str = "metal";
-
 pub fn generate_command<D: Device>(
     open_device: impl FnOnce() -> Result<D, CliError>,
+    backend: &str,
     args: &GenerateArgs,
 ) -> Result<(), CliError> {
     let directory = resolve_snapshot(&args.model)?;
@@ -111,7 +110,7 @@ pub fn generate_command<D: Device>(
     let decode_total = generation.decode_steps.iter().sum::<Duration>();
     info!(
         message = "Generated text.",
-        device = DEVICE,
+        device = backend,
         prompt_tokens = prompt_ids.len(),
         generated_tokens = generation.token_ids.concat().len(),
         prefill_ms = %generation.prefill.as_millis(),

@@ -3,13 +3,13 @@ use std::ptr::NonNull;
 
 use objc2_metal::MTLSize;
 
-use crate::metal::args::{
+use crate::backends::metal::args::{
     IndexSelectArgs,
     MatmulArgs,
     ReduceArgs,
     StridedArgs,
 };
-use crate::metal::error::{
+use crate::backends::metal::error::{
     MetalError,
     not_float,
 };
@@ -165,8 +165,8 @@ pub fn reduce_kernel(op: ReduceOp) -> &'static str {
 mod tests {
     use objc2_metal::MTLSize;
 
-    use crate::metal::MetalError;
-    use crate::metal::kernel::{
+    use crate::backends::metal::MetalError;
+    use crate::backends::metal::kernel::{
         Grid,
         Kernel,
         to_dtype_kernel,
