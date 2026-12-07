@@ -1,3 +1,4 @@
+mod compare;
 mod error;
 mod metadata;
 mod metrics;
@@ -18,6 +19,15 @@ use tracing::{
     info,
 };
 
+pub use self::compare::{
+    Comparison,
+    Metric,
+    MetricComparison,
+    RegressionThreshold,
+    ReportView,
+    Verdict,
+    compare,
+};
 pub use self::error::BenchError;
 pub use self::metadata::{
     Metadata,

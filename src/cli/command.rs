@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{
     BufWriter,
+    Read,
     Write,
 };
 use std::num::NonZeroU32;
@@ -21,9 +22,13 @@ use chrono::{
 };
 use foundry::bench::{
     BenchConfig,
+    Comparison,
     Metadata,
+    Metric,
     Report,
+    ReportView,
     bench,
+    compare,
     git_commit,
 };
 use foundry::eval::{
@@ -63,12 +68,15 @@ use tracing::{
 use crate::cli::error::CliError;
 use crate::cli::{
     BenchArgs,
+    BenchCompareArgs,
     EvalArgs,
     ModelId,
 };
 
 const BENCH_REPORT_FILE: &str = "report.json";
 const EVAL_REPORT_FILE: &str = "eval.json";
+// Reports hold every run's samples and profiles; 64 MiB leaves a wide margin.
+const MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
 const HUB_URL: &str = "https://huggingface.co";
 // Files read by Foundry. Globs follow globset, where `*` also matches `/`.
 const SNAPSHOT_FILE_PATTERNS: [&str; 6] = [
@@ -228,6 +236,96 @@ pub fn bench_command<D: Device>(
         report = %report_path.display(),
     );
     Ok(())
+}
+
+pub fn bench_compare_command(args: &BenchCompareArgs) -> Result<(), CliError> {
+    let baseline = read_report_view(&args.baseline)?;
+    let current = read_report_view(&args.current)?;
+    let comparison = compare(&baseline, &current, args.max_regression).map_err(|error| {
+        error!(
+            message = "Benchmark reports cannot be compared.",
+            baseline = %args.baseline.display(),
+            current = %args.current.display(),
+            %error,
+        );
+        CliError::Incomparable
+    })?;
+    write_comparison(&mut std::io::stdout().lock(), &comparison).map_err(|error| {
+        error!(message = "Writing the comparison to stdout failed.", %error);
+        CliError::Output
+    })?;
+    let max_regression_percent = args.max_regression.percent();
+    if comparison.has_regression() {
+        error!(
+            message = "A throughput regressed beyond the threshold.",
+            max_regression_percent
+        );
+        return Err(CliError::Regression);
+    }
+    info!(
+        message = "No throughput regressed beyond the threshold.",
+        max_regression_percent
+    );
+    Ok(())
+}
+
+fn read_report_view(path: &Path) -> Result<ReportView, CliError> {
+    let read_error = |error: &dyn std::error::Error| {
+        error!(
+            message = "Reading a benchmark report failed.",
+            path = %path.display(),
+            %error,
+        );
+        CliError::ReportRead
+    };
+    let file = File::open(path).map_err(|error| read_error(&error))?;
+    let file_bytes = file.metadata().map_err(|error| read_error(&error))?.len();
+    if file_bytes > MAX_REPORT_BYTES {
+        error!(
+            message = "Benchmark report is larger than the read limit.",
+            path = %path.display(),
+            file_bytes,
+            max_bytes = MAX_REPORT_BYTES,
+        );
+        return Err(CliError::ReportRead);
+    }
+    let mut json = String::new();
+    file.take(MAX_REPORT_BYTES)
+        .read_to_string(&mut json)
+        .map_err(|error| read_error(&error))?;
+    json.parse().map_err(|error| read_error(&error))
+}
+
+fn write_comparison(
+    out: &mut impl Write,
+    comparison: &Comparison,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{:<24} {:>16} {:>16} {:>10}  verdict",
+        "metric", "baseline", "current", "change"
+    )?;
+    comparison.metrics.iter().try_for_each(|metric| {
+        let value = |value: Option<f64>| match (metric.metric, value) {
+            (_, None) => "-".to_owned(),
+            (Metric::PeakMemoryBytes, Some(value)) => format!("{value:.0}"),
+            (Metric::PromptTokensPerS | Metric::DecodeTokensPerS, Some(value)) => {
+                format!("{value:.2}")
+            }
+        };
+        let change = metric
+            .change_percent
+            .map_or_else(|| "-".to_owned(), |change| format!("{change:+.2} %"));
+        writeln!(
+            out,
+            "{:<24} {:>16} {:>16} {:>10}  {}",
+            metric.metric.name(),
+            value(metric.baseline),
+            value(metric.current),
+            change,
+            metric.verdict.name(),
+        )
+    })
 }
 
 pub fn eval_command<D: Device>(
@@ -588,12 +686,19 @@ fn write_token_ids(
 mod tests {
     use std::num::NonZeroU32;
 
+    use foundry::bench::{
+        Comparison,
+        Metric,
+        MetricComparison,
+        Verdict,
+    };
     use hf_hub::HFError;
 
     use crate::cli::ModelId;
     use crate::cli::command::{
         check_token_ids,
         download_failed,
+        write_comparison,
         write_token_ids,
     };
     use crate::cli::error::CliError;
@@ -655,6 +760,49 @@ mod tests {
             String::from_utf8(out),
             Ok("[1,2,3]\n".to_owned()),
             "token IDs as a JSON array"
+        );
+    }
+
+    #[test]
+    fn comparison_table_lists_each_metric_with_its_verdict() {
+        let comparison = Comparison {
+            metrics: vec![
+                MetricComparison {
+                    metric: Metric::PromptTokensPerS,
+                    baseline: Some(133.214),
+                    current: Some(140.0),
+                    change_percent: Some(5.094),
+                    verdict: Verdict::Pass,
+                },
+                MetricComparison {
+                    metric: Metric::DecodeTokensPerS,
+                    baseline: Some(6.9),
+                    current: None,
+                    change_percent: None,
+                    verdict: Verdict::NotComparable,
+                },
+                MetricComparison {
+                    metric: Metric::PeakMemoryBytes,
+                    baseline: Some(7_000_000_000.0),
+                    current: Some(6_300_000_000.0),
+                    change_percent: Some(-10.0),
+                    verdict: Verdict::Info,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        write_comparison(&mut out, &comparison).expect("writing to a vector succeeds");
+        assert_eq!(
+            String::from_utf8(out),
+            Ok(concat!(
+                "metric                           baseline          current     change  verdict\n",
+                "prompt_tokens_per_s.p50            133.21           140.00    +5.09 %  pass\n",
+                "decode_tokens_per_s.p50              6.90                -          -  not \
+                 comparable\n",
+                "peak_memory_bytes              7000000000       6300000000   -10.00 %  info\n",
+            )
+            .to_owned()),
+            "one aligned row per metric"
         );
     }
 }

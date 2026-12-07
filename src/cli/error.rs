@@ -87,4 +87,13 @@ pub enum CliError {
 
     #[error("Reading the input failed.")]
     Input,
+
+    #[error("Reading a benchmark report failed.")]
+    ReportRead,
+
+    #[error("Benchmark reports cannot be compared.")]
+    Incomparable,
+
+    #[error("A throughput regressed beyond the threshold.")]
+    Regression,
 }

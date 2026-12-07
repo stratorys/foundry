@@ -32,4 +32,13 @@ pub enum BenchError {
 
     #[error("Sample count does not fit in u32.")]
     SampleCountOverflow,
+
+    #[error("Benchmark report does not follow the report schema.")]
+    ReportSchema,
+
+    #[error("Benchmark reports differ in model, device or configuration.")]
+    IncomparableReports,
+
+    #[error("Regression threshold is not a percentage in [0, 100).")]
+    RegressionThreshold,
 }

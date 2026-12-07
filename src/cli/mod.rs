@@ -19,7 +19,10 @@ use foundry::backends::{
     DeviceTask,
     run_on,
 };
-use foundry::bench::TimingScope;
+use foundry::bench::{
+    RegressionThreshold,
+    TimingScope,
+};
 use foundry::generate::SamplingOverrides;
 use foundry::nn::{
     Device,
@@ -30,6 +33,7 @@ use tracing::error;
 use self::chat::chat_command;
 use self::command::{
     bench_command,
+    bench_compare_command,
     download,
     eval_command,
     run,
@@ -92,6 +96,11 @@ pub enum Command {
         about = "Benchmark prefill and greedy decode on random token IDs and write report.json."
     )]
     Bench(BenchArgs),
+    #[command(
+        about = "Compare the throughputs of a benchmark report with a baseline report and fail on \
+                 a regression beyond the threshold."
+    )]
+    BenchCompare(BenchCompareArgs),
     #[command(
         about = "Compare each submodule with reference activations on the selected device and \
                  write eval.json."
@@ -252,6 +261,23 @@ pub struct BenchArgs {
     out: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Args)]
+pub struct BenchCompareArgs {
+    #[arg(long, help = "Baseline report.json.")]
+    baseline: PathBuf,
+    #[arg(
+        long,
+        help = "Current report.json, measured with the same model, device and options."
+    )]
+    current: PathBuf,
+    #[arg(
+        long,
+        default_value = "5",
+        help = "Largest drop of a median throughput, in percent of the baseline, that passes."
+    )]
+    max_regression: RegressionThreshold,
+}
+
 #[derive(Debug, PartialEq, Eq, Args)]
 pub struct EvalArgs {
     #[arg(long, help = "Hugging Face repository id, as owner/name.")]
@@ -302,11 +328,18 @@ impl fmt::Display for ModelId {
 }
 
 pub fn execute(cli: Cli) -> Result<(), CliError> {
-    if let Command::Download {
-        model,
-    } = &cli.command
-    {
-        return download(model);
+    match &cli.command {
+        Command::Download {
+            model,
+        } => return download(model),
+        Command::BenchCompare(args) => return bench_compare_command(args),
+        Command::Run {
+            ..
+        }
+        | Command::Generate(_)
+        | Command::Chat(_)
+        | Command::Bench(_)
+        | Command::Eval(_) => {}
     }
     let backend = cli
         .device
@@ -347,6 +380,7 @@ impl DeviceTask for CommandTask {
             Command::Generate(args) => generate_command(|| open(None), device, &args),
             Command::Chat(args) => chat_command(|| open(None), &args),
             Command::Bench(args) => bench_command(|| open(args.profile), device, &args),
+            Command::BenchCompare(args) => bench_compare_command(&args),
             Command::Eval(args) => eval_command(|| open(None), device, &args),
         }
     }
@@ -362,11 +396,15 @@ mod tests {
         CommandFactory,
         Parser,
     };
-    use foundry::bench::TimingScope;
+    use foundry::bench::{
+        RegressionThreshold,
+        TimingScope,
+    };
 
     use crate::cli::error::ModelIdError;
     use crate::cli::{
         BenchArgs,
+        BenchCompareArgs,
         Cli,
         Command,
         EvalArgs,
@@ -512,10 +550,54 @@ mod tests {
                 }
                 | Command::Generate(_)
                 | Command::Chat(_)
+                | Command::BenchCompare(_)
                 | Command::Eval(_) => None,
             })
             .map_err(|e| e.kind());
         assert_eq!(batch, Ok(NonZeroU32::new(8)), "batch of eight sequences");
+    }
+
+    #[test]
+    fn bench_compare_parses_reports_and_threshold() {
+        let parse = |line: &str| {
+            Cli::try_parse_from(line.split_whitespace())
+                .map(|cli| cli.command)
+                .map_err(|e| e.kind())
+        };
+        let args = |max_regression: f64| {
+            Command::BenchCompare(BenchCompareArgs {
+                baseline: PathBuf::from("a/report.json"),
+                current: PathBuf::from("b/report.json"),
+                max_regression: RegressionThreshold::try_from(max_regression)
+                    .expect("threshold is a valid percentage"),
+            })
+        };
+        assert_eq!(
+            parse("foundry bench-compare --baseline a/report.json --current b/report.json"),
+            Ok(args(5.0)),
+            "default threshold of 5 %"
+        );
+        assert_eq!(
+            parse(
+                "foundry bench-compare --baseline a/report.json --current b/report.json \
+                 --max-regression 2.5"
+            ),
+            Ok(args(2.5)),
+            "explicit threshold"
+        );
+        assert_eq!(
+            parse(
+                "foundry bench-compare --baseline a/report.json --current b/report.json \
+                 --max-regression 100"
+            ),
+            Err(ErrorKind::ValueValidation),
+            "threshold of 100 % or more"
+        );
+        assert_eq!(
+            parse("foundry bench-compare --baseline a/report.json"),
+            Err(ErrorKind::MissingRequiredArgument),
+            "current report missing"
+        );
     }
 
     #[test]

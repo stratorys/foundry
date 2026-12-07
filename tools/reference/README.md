@@ -68,6 +68,29 @@ Results are written to `$OUT`:
 | `eval.json` | Module and generation comparisons against transformers and MLX. |
 | `report.json` | Configuration, token IDs, raw timings, common metrics, peak Metal memory and source commit. |
 
+## 4. Check for a regression
+
+Compare the new report with the latest committed baseline measured with the same command:
+
+```sh
+./target/release/foundry bench-compare --baseline benchmarks/<baseline>/report.json --current "$OUT/report.json" --max-regression 5
+```
+
+The reports must have the same model, device, device name and `config`; otherwise the command
+fails without comparing. It prints one row per metric to stdout:
+
+| Metric | Verdict |
+|---|---|
+| `prompt_tokens_per_s.p50` | `regression` if it drops by more than `--max-regression` percent of the baseline, otherwise `pass`. |
+| `decode_tokens_per_s.p50` | Same rule. |
+| `peak_memory_bytes` | `info`: the change is reported without threshold. |
+
+The p50 is the median of per-run rates (see below). A metric that is `null` in either report,
+or whose baseline is zero, is `not comparable` and does not fail. The threshold defaults to
+5 % and must be in [0, 100). The command exits with an error when any throughput regresses.
+Reports written before the `metrics.*_tokens_per_s` fields existed, such as
+`benchmarks/20261018T165910Z-llama-3.2-3b-metal/report.json`, are rejected.
+
 ## Common metrics
 
 All measurements in `report.json` come from Foundry. One `metrics` object contains the
