@@ -25,7 +25,7 @@ pub struct Operand<'layout, S> {
 }
 
 impl<'layout, S> Operand<'layout, S> {
-    fn new(
+    pub(crate) fn new(
         storage: S,
         layout: &'layout Layout,
         dtype: DType,
@@ -394,7 +394,7 @@ impl<D: Device> Tensor<D> {
         }
     }
 
-    fn operand(&self) -> Operand<'_, &D::Storage> {
+    pub(crate) fn operand(&self) -> Operand<'_, &D::Storage> {
         Operand::new(&self.storage, &self.layout, self.dtype)
     }
 }
