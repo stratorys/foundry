@@ -266,9 +266,9 @@ pub struct BenchArgs {
     #[arg(
         long,
         value_enum,
-        help = "Record device dispatches, allocations and GPU busy time per step; steps keeps \
-                execution unchanged, kernels also times each kernel with one dispatch per command \
-                buffer, which slows wall times."
+        help = "Record device dispatches, allocations and device busy time per step; steps keeps \
+                execution unchanged, kernels also times each kernel with one dispatch per \
+                submission, which slows wall times."
     )]
     profile: Option<ProfileMode>,
     #[arg(long, help = "Directory that receives report.json.")]

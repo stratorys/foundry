@@ -40,8 +40,8 @@ pub use self::module::Module;
 pub use self::norm::RmsNorm;
 pub use self::primitive::Device;
 pub use self::profile::{
+    DeviceInterval,
     DeviceProfile,
-    GpuInterval,
     KernelProfile,
     ProfileMode,
 };

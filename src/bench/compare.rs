@@ -261,7 +261,7 @@ mod tests {
             "metadata": {
                 "git_commit": null,
                 "test_time": "2026-12-07T10:00:00Z",
-                "device": "metal",
+                "device": "test-backend",
                 "device_name": "Apple M4 Pro",
                 "model_id": "meta-llama/Llama-3.2-3B-Instruct",
                 "model_bytes": 6_425_499_648_u64,

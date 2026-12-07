@@ -673,13 +673,13 @@ mod tests {
         fn count_dispatch(
             &mut self,
             kernel: &str,
-            gpu_ns: f64,
+            device_ns: f64,
         ) {
             if let Some(profile) = &mut self.profile {
                 profile.count_dispatch(kernel.to_owned());
                 let timing = profile.kernels.get_mut(kernel).expect("counted kernel");
-                timing.gpu_ns = Some(timing.gpu_ns.unwrap_or(0.0) + gpu_ns);
-                profile.gpu_busy_ns = Some(profile.gpu_busy_ns.unwrap_or(0.0) + gpu_ns);
+                timing.device_ns = Some(timing.device_ns.unwrap_or(0.0) + device_ns);
+                profile.device_busy_ns = Some(profile.device_busy_ns.unwrap_or(0.0) + device_ns);
             }
         }
 
@@ -1136,14 +1136,14 @@ mod tests {
                                             "forward".to_owned(),
                                             KernelProfile {
                                                 dispatch_count: 1,
-                                                gpu_ns: Some(1.0),
+                                                device_ns: Some(1.0),
                                             },
                                         ),
                                         (
                                             "reduce".to_owned(),
                                             KernelProfile {
                                                 dispatch_count: 1,
-                                                gpu_ns: Some(2.0),
+                                                device_ns: Some(2.0),
                                             },
                                         ),
                                     ]
@@ -1153,7 +1153,7 @@ mod tests {
                                         "forward".to_owned(),
                                         KernelProfile {
                                             dispatch_count: 1,
-                                            gpu_ns: Some(1.0),
+                                            device_ns: Some(1.0),
                                         },
                                     )]
                                     .into()
@@ -1161,7 +1161,7 @@ mod tests {
                                 allocation_count: if includes_selection { 3 } else { 2 },
                                 allocated_bytes: input_bytes
                                     .saturating_add(if includes_selection { 12 } else { 8 }),
-                                gpu_busy_ns: Some(if includes_selection { 3.0 } else { 1.0 }),
+                                device_busy_ns: Some(if includes_selection { 3.0 } else { 1.0 }),
                             })
                         };
                     for run in &report.runs {

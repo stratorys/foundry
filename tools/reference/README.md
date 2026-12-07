@@ -213,15 +213,15 @@ full generation wall time. Rates below use seconds; stored latency values use na
 | `decode_dispatch_count` | Dispatch count per decode step; profiling only. |
 | `decode_allocation_count` | Buffer allocation count per decode step; profiling only. |
 | `decode_allocated_bytes` | Sum of requested buffer bytes per decode step; profiling only. |
-| `decode_gpu_busy_ns` | GPU command-buffer interval union per decode step, in nanoseconds; profiling only. |
-| `decode_gpu_idle_ns` | Per-step `step_ns - gpu_busy_ns`; profiling only. |
-| `decode_kernel_gpu_ns` | Map of kernel keys to per-step GPU time summaries, in nanoseconds; `kernels` mode only. |
+| `decode_device_busy_ns` | Union of device execution intervals per decode step, in nanoseconds; profiling only. |
+| `decode_device_idle_ns` | Per-step `step_ns - device_busy_ns`; profiling only. |
+| `decode_kernel_device_ns` | Map of kernel keys to per-step device time summaries, in nanoseconds; `kernels` mode only. |
 
 Choose `--timing-scope generation` (default) or `--timing-scope forward`. Run them in separate
 invocations and output directories so synchronization used to isolate forwards does not
-perturb the generation pass. Both retain host wall times, not GPU-only times.
+perturb the generation pass. Both retain host wall times, not device-only times.
 
-- **Generation:** step timers include CPU input preparation, allocations, encoding, GPU work,
+- **Generation:** step timers include CPU input preparation, allocations, encoding, device work,
   greedy selection and token readback. `first_token_ns` and `generation_ns` additionally
   include decoder/KV initialization, any initial cache depth and orchestration. Input drawing,
   result-array preparation, model loading, report writing and decoder teardown are excluded.
@@ -262,9 +262,9 @@ inserted inside timed steps to measure memory.
 
 ### Device profiling
 
-Use `--profile steps` to record dispatches, allocations and GPU time while keeping the normal
+Use `--profile steps` to record dispatches, allocations and device time while keeping the normal
 command-buffer batching and in-flight limit. Recording counters adds CPU overhead. Use
-`--profile kernels` to also attribute GPU time to individual kernel keys: it runs one dispatch
+`--profile kernels` to also attribute device time to individual kernel keys: it runs one dispatch
 per command buffer and waits for completion before submitting the next. Its wall times and
 throughputs are perturbed and are unsuitable for normal performance comparisons.
 
@@ -289,24 +289,29 @@ The selected mode is stored in `config.profile`. Raw profiles appear in
 | Profile field | Meaning |
 |---|---|
 | `kernels[key].dispatch_count` | Number of dispatches for this key during the step. |
-| `kernels[key].gpu_ns` | Sum of GPU command-buffer durations for this key, in nanoseconds; present only in `kernels` mode. |
+| `kernels[key].device_ns` | Sum of device execution intervals for this key, in nanoseconds; present only in `kernels` mode. |
 | `allocation_count` | Number of buffer allocations during the step. |
 | `allocated_bytes` | Sum of requested buffer sizes, in bytes, including buffers freed during the step; distinct from peak or resident memory. |
-| `gpu_busy_ns` | Duration of the union of completed command-buffer GPU intervals, in nanoseconds; overlapping intervals count once. |
+| `device_busy_ns` | Duration of the union of completed device execution intervals, in nanoseconds; overlapping intervals count once. |
 
 Kernel keys name operations such as `binary_add` or `reduce_argmax`. Matmul keys include
 batch product and matrix dimensions, for example `matmul b1 m1 k3072 n8192`. Operand copies
 are counted and timed separately.
 
 The `metrics.decode_*` profiling summaries pool decode steps from measured runs, excluding
-the prompt and warmups. Each `decode_kernel_gpu_ns` entry summarizes the total time for its
-key in each decode step that ran it; missing keys contribute no sample. `decode_gpu_idle_ns`
+the prompt and warmups. Each `decode_kernel_device_ns` entry summarizes the total time for its
+key in each decode step that ran it; missing keys contribute no sample. `decode_device_idle_ns`
 summarizes the time outside the recorded command-buffer intervals. It is not a hardware
 utilization counter or a separate measurement of CPU encoding, allocation or waiting time.
-Command-buffer durations include all time between Metal's `GPUStartTime` and `GPUEndTime`.
+On Metal, an execution interval is one command buffer, from its `GPUStartTime` to its
+`GPUEndTime`.
+
+Reports written before 2026-12-07 name these fields `gpu_busy_ns`, `gpu_ns`,
+`decode_gpu_busy_ns`, `decode_gpu_idle_ns` and `decode_kernel_gpu_ns`; they were renamed so that
+the report does not assume the device is a GPU. `bench-compare` reads none of them.
 
 Without profiling, raw profile fields are omitted, scalar profiling summaries are `null`,
-and `decode_kernel_gpu_ns` is an empty map. In `steps` mode that map is also empty.
+and `decode_kernel_device_ns` is an empty map. In `steps` mode that map is also empty.
 
 ### Decode samples and context
 
@@ -350,7 +355,7 @@ commands. Matching metric names alone do not establish equal measurement boundar
 | [vLLM benchmarks](https://github.com/vllm-project/vllm/tree/main/vllm/benchmarks) | Local latency and input/output throughput; first-token latency, TPOT and ITL. | Use a local benchmark for local inference comparisons. Client/server measurements include additional work. |
 | [SGLang benchmarks](https://docs.sglang.ai/developer_guide/bench_serving) | Latency and input/output throughput; first-token latency, TPOT and ITL. | Separate engine execution from streaming-client latency and concurrent serving throughput. |
 
-GPU command-buffer times are available through device profiling above. Loading/compilation
+Device execution times are available through device profiling above. Loading/compilation
 time, process RSS and serving metrics are not currently instrumented in this report. For external
 metrics with a different numerator or interval, use the retained raw samples and explicit
 formula; do not label a Foundry calculation as an actual run of that engine.

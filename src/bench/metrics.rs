@@ -14,8 +14,8 @@ use crate::nn::DeviceProfile;
 
 const NS_PER_S: f64 = 1e9;
 
-/// One set of metrics for Foundry; durations are host wall times, not GPU-only
-/// times.
+/// One set of metrics for Foundry; durations are host wall times, not
+/// device-only times.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Metrics {
     pub prompt_step_ns: Option<Summary>,
@@ -34,10 +34,10 @@ pub struct Metrics {
     pub decode_dispatch_count: Option<Summary>,
     pub decode_allocation_count: Option<Summary>,
     pub decode_allocated_bytes: Option<Summary>,
-    pub decode_gpu_busy_ns: Option<Summary>,
-    // Step wall time minus GPU busy time: encoding, allocation and waits.
-    pub decode_gpu_idle_ns: Option<Summary>,
-    pub decode_kernel_gpu_ns: BTreeMap<String, Summary>,
+    pub decode_device_busy_ns: Option<Summary>,
+    // Step wall time minus device busy time: encoding, allocation and waits.
+    pub decode_device_idle_ns: Option<Summary>,
+    pub decode_kernel_device_ns: BTreeMap<String, Summary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -139,18 +139,18 @@ impl Metrics {
             decode_allocated_bytes: decode_profile_summary(|_, profile| {
                 Some(u64_to_f64(profile.allocated_bytes))
             })?,
-            decode_gpu_busy_ns: decode_profile_summary(|_, profile| profile.gpu_busy_ns)?,
-            decode_gpu_idle_ns: decode_profile_summary(|sample, profile| {
+            decode_device_busy_ns: decode_profile_summary(|_, profile| profile.device_busy_ns)?,
+            decode_device_idle_ns: decode_profile_summary(|sample, profile| {
                 profile
-                    .gpu_busy_ns
+                    .device_busy_ns
                     .map(|busy_ns| u64_to_f64(sample.step_ns) - busy_ns)
             })?,
-            decode_kernel_gpu_ns: decode_kernel_gpu_ns(runs)?,
+            decode_kernel_device_ns: decode_kernel_device_ns(runs)?,
         })
     }
 }
 
-fn decode_kernel_gpu_ns(runs: &[RunSamples]) -> Result<BTreeMap<String, Summary>, BenchError> {
+fn decode_kernel_device_ns(runs: &[RunSamples]) -> Result<BTreeMap<String, Summary>, BenchError> {
     let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for profile in runs
         .iter()
@@ -158,14 +158,14 @@ fn decode_kernel_gpu_ns(runs: &[RunSamples]) -> Result<BTreeMap<String, Summary>
         .filter_map(|sample| sample.profile.as_ref())
     {
         for (kernel, timing) in &profile.kernels {
-            if let Some(gpu_ns) = timing.gpu_ns {
-                samples.entry(kernel.clone()).or_default().push(gpu_ns);
+            if let Some(device_ns) = timing.device_ns {
+                samples.entry(kernel.clone()).or_default().push(device_ns);
             }
         }
     }
     samples
         .into_iter()
-        .map(|(kernel, gpu_ns)| Ok((kernel, Summary::try_from(gpu_ns.as_slice())?)))
+        .map(|(kernel, device_ns)| Ok((kernel, Summary::try_from(device_ns.as_slice())?)))
         .collect()
 }
 
@@ -554,27 +554,27 @@ mod tests {
     #[test]
     fn decode_profiles_summarize_each_step_and_exclude_the_prompt() {
         let profile =
-            |dispatch_count, allocation_count, allocated_bytes, gpu_busy_ns| DeviceProfile {
+            |dispatch_count, allocation_count, allocated_bytes, device_busy_ns| DeviceProfile {
                 kernels: [
                     (
                         "binary_add".to_owned(),
                         KernelProfile {
                             dispatch_count,
-                            gpu_ns: None,
+                            device_ns: None,
                         },
                     ),
                     (
                         "matmul".to_owned(),
                         KernelProfile {
                             dispatch_count: 1,
-                            gpu_ns: None,
+                            device_ns: None,
                         },
                     ),
                 ]
                 .into(),
                 allocation_count,
                 allocated_bytes,
-                gpu_busy_ns,
+                device_busy_ns,
             };
         let mut sample = run(Some(100), vec![10, 10], 3, 1);
         sample.prompt_profile = Some(profile(99, 99, 99, Some(99.0)));
@@ -588,8 +588,8 @@ mod tests {
                 metrics.decode_dispatch_count,
                 metrics.decode_allocation_count,
                 metrics.decode_allocated_bytes,
-                metrics.decode_gpu_busy_ns,
-                metrics.decode_gpu_idle_ns,
+                metrics.decode_device_busy_ns,
+                metrics.decode_device_idle_ns,
             ]
             .map(|summary| summary.map(|s| (s.count, s.min, s.max)))
         };
@@ -617,16 +617,16 @@ mod tests {
     }
 
     #[test]
-    fn kernel_gpu_time_is_summarized_per_kernel_over_decode_steps_only() {
+    fn kernel_device_time_is_summarized_per_kernel_over_decode_steps_only() {
         let profile = |kernels: &[(&'static str, f64)]| DeviceProfile {
             kernels: kernels
                 .iter()
-                .map(|&(kernel, gpu_ns)| {
+                .map(|&(kernel, device_ns)| {
                     (
                         kernel.to_owned(),
                         KernelProfile {
                             dispatch_count: 1,
-                            gpu_ns: Some(gpu_ns),
+                            device_ns: Some(device_ns),
                         },
                     )
                 })
@@ -646,7 +646,7 @@ mod tests {
         let metrics = Metrics::from_runs(&[sample], &config(4, 1)).expect("metrics");
         assert_eq!(
             metrics
-                .decode_kernel_gpu_ns
+                .decode_kernel_device_ns
                 .iter()
                 .map(|(kernel, s)| (kernel.as_str(), s.count, s.min, s.max))
                 .collect::<Vec<_>>(),
@@ -656,7 +656,7 @@ mod tests {
         let untimed =
             Metrics::from_runs(&[run(Some(100), vec![10], 2, 1)], &config(4, 1)).expect("metrics");
         assert_eq!(
-            untimed.decode_kernel_gpu_ns,
+            untimed.decode_kernel_device_ns,
             BTreeMap::new(),
             "no kernel time without kernel profiling"
         );

@@ -18,7 +18,7 @@ use crate::backends::metal::{
     Queue,
 };
 use crate::nn::{
-    GpuInterval,
+    DeviceInterval,
     ProfileMode,
 };
 
@@ -32,7 +32,7 @@ pub struct CommandStream {
     in_flight: VecDeque<InFlight>,
     failed: bool,
     profile_mode: Option<ProfileMode>,
-    gpu_intervals: Vec<GpuInterval>,
+    gpu_intervals: Vec<DeviceInterval>,
 }
 
 struct OpenBuffer {
@@ -72,7 +72,7 @@ impl CommandStream {
     pub fn queue(&self) -> &Queue { &self.queue }
 
     // Completed command buffers only: synchronize first to include all work.
-    pub fn take_gpu_intervals(&mut self) -> Option<Vec<GpuInterval>> {
+    pub fn take_gpu_intervals(&mut self) -> Option<Vec<DeviceInterval>> {
         self.profile_mode
             .map(|_| std::mem::take(&mut self.gpu_intervals))
     }
@@ -190,7 +190,7 @@ impl CommandStream {
         match command_buffer.status() {
             MTLCommandBufferStatus::Completed => {
                 if self.profile_mode.is_some() {
-                    self.gpu_intervals.push(GpuInterval {
+                    self.gpu_intervals.push(DeviceInterval {
                         kernel: in_flight.kernel,
                         start_s: command_buffer.GPUStartTime(),
                         end_s: command_buffer.GPUEndTime(),

@@ -8,7 +8,7 @@ const NS_PER_S: f64 = 1e9;
 #[serde(rename_all = "lowercase")]
 pub enum ProfileMode {
     Steps,
-    // One dispatch per command buffer: per-kernel GPU time, perturbed wall
+    // One dispatch per submission: per-kernel device time, perturbed wall
     // time.
     Kernels,
 }
@@ -18,20 +18,21 @@ pub struct DeviceProfile {
     pub kernels: BTreeMap<String, KernelProfile>,
     pub allocation_count: u64,
     pub allocated_bytes: u64,
-    pub gpu_busy_ns: Option<f64>,
+    pub device_busy_ns: Option<f64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
 pub struct KernelProfile {
     pub dispatch_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_ns: Option<f64>,
+    pub device_ns: Option<f64>,
 }
 
-// Host times in seconds, as Metal reports them; `kernel` is set only when the
-// command buffer ran that single kernel.
+// An interval during which the device executed submitted work, in seconds on
+// a clock chosen by the backend; `kernel` is set only when the submission ran
+// that single kernel.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GpuInterval {
+pub struct DeviceInterval {
     pub kernel: Option<String>,
     pub start_s: f64,
     pub end_s: f64,
@@ -60,11 +61,11 @@ impl DeviceProfile {
         })
     }
 
-    pub fn with_gpu_intervals(
+    pub fn with_device_intervals(
         mut self,
-        intervals: Vec<GpuInterval>,
+        intervals: Vec<DeviceInterval>,
     ) -> Self {
-        self.gpu_busy_ns = Some(busy_ns(
+        self.device_busy_ns = Some(busy_ns(
             intervals
                 .iter()
                 .map(|interval| (interval.start_s, interval.end_s))
@@ -73,8 +74,8 @@ impl DeviceProfile {
         intervals.into_iter().for_each(|interval| {
             if let Some(kernel) = interval.kernel {
                 let kernel = self.kernels.entry(kernel).or_default();
-                let gpu_ns = (interval.end_s - interval.start_s) * NS_PER_S;
-                kernel.gpu_ns = Some(kernel.gpu_ns.unwrap_or(0.0) + gpu_ns);
+                let device_ns = (interval.end_s - interval.start_s) * NS_PER_S;
+                kernel.device_ns = Some(kernel.device_ns.unwrap_or(0.0) + device_ns);
             }
         });
         self
@@ -104,14 +105,14 @@ mod tests {
 
     use crate::nn::profile::busy_ns;
     use crate::nn::{
+        DeviceInterval,
         DeviceProfile,
-        GpuInterval,
         KernelProfile,
     };
 
     #[test]
-    fn gpu_intervals_add_busy_time_and_time_per_single_kernel_buffer() {
-        let interval = |kernel, start_s, end_s| GpuInterval {
+    fn device_intervals_add_busy_time_and_time_per_single_kernel_submission() {
+        let interval = |kernel, start_s, end_s| DeviceInterval {
             kernel,
             start_s,
             end_s,
@@ -121,12 +122,12 @@ mod tests {
                 "binary_add".to_owned(),
                 KernelProfile {
                     dispatch_count: 2,
-                    gpu_ns: None,
+                    device_ns: None,
                 },
             )]),
             ..DeviceProfile::default()
         }
-        .with_gpu_intervals(vec![
+        .with_device_intervals(vec![
             interval(Some("binary_add".to_owned()), 0.0, 0.5),
             interval(Some("matmul".to_owned()), 0.25, 1.0),
             interval(Some("binary_add".to_owned()), 1.0, 1.25),
@@ -140,27 +141,27 @@ mod tests {
                         "binary_add".to_owned(),
                         KernelProfile {
                             dispatch_count: 2,
-                            gpu_ns: Some(0.75e9),
+                            device_ns: Some(0.75e9),
                         }
                     ),
                     (
                         "matmul".to_owned(),
                         KernelProfile {
                             dispatch_count: 0,
-                            gpu_ns: Some(0.75e9),
+                            device_ns: Some(0.75e9),
                         }
                     ),
                 ]),
-                gpu_busy_ns: Some(1.75e9),
+                device_busy_ns: Some(1.75e9),
                 ..DeviceProfile::default()
             },
             "kernel times are summed per kernel, busy time merges overlaps and keeps untagged \
              buffers"
         );
         assert_eq!(
-            DeviceProfile::default().with_gpu_intervals(Vec::new()),
+            DeviceProfile::default().with_device_intervals(Vec::new()),
             DeviceProfile {
-                gpu_busy_ns: Some(0.0),
+                device_busy_ns: Some(0.0),
                 ..DeviceProfile::default()
             },
             "no completed command buffer means zero busy time and no kernel time"
@@ -201,20 +202,20 @@ mod tests {
                         "binary_add".to_owned(),
                         KernelProfile {
                             dispatch_count: 2,
-                            gpu_ns: None,
+                            device_ns: None,
                         }
                     ),
                     (
                         "matmul".to_owned(),
                         KernelProfile {
                             dispatch_count: 1,
-                            gpu_ns: None,
+                            device_ns: None,
                         }
                     ),
                 ]),
                 allocation_count: 3,
                 allocated_bytes: 4112,
-                gpu_busy_ns: None,
+                device_busy_ns: None,
             },
             "dispatches grouped by kernel, allocations and bytes summed"
         );
@@ -228,12 +229,12 @@ mod tests {
                 "copy".to_owned(),
                 KernelProfile {
                     dispatch_count: u64::MAX,
-                    gpu_ns: None,
+                    device_ns: None,
                 },
             )]),
             allocation_count: u64::MAX,
             allocated_bytes: u64::MAX,
-            gpu_busy_ns: None,
+            device_busy_ns: None,
         };
         profile.count_dispatch("copy".to_owned());
         profile.count_dispatch("matmul".to_owned());

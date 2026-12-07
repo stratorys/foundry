@@ -586,7 +586,7 @@ impl Device for MetalDevice {
     fn take_profile(&mut self) -> Option<DeviceProfile> {
         let profile = self.profile.as_mut().map(std::mem::take)?;
         let intervals = self.stream.take_gpu_intervals().unwrap_or_default();
-        Some(profile.with_gpu_intervals(intervals))
+        Some(profile.with_device_intervals(intervals))
     }
 
     fn storage_from_bytes(
@@ -895,22 +895,22 @@ mod tests {
                     kernels: BTreeMap::new(),
                     allocation_count: 2,
                     allocated_bytes: 32,
-                    gpu_busy_ns: Some(0.0),
+                    device_busy_ns: Some(0.0),
                 }),
                 Some(DeviceProfile {
                     kernels: BTreeMap::from([(
                         "binary_add".to_owned(),
                         KernelProfile {
                             dispatch_count: 3,
-                            gpu_ns: None,
+                            device_ns: None,
                         },
                     )]),
                     allocation_count: 3,
                     allocated_bytes: 48,
-                    gpu_busy_ns: Some(0.0),
+                    device_busy_ns: Some(0.0),
                 }),
                 Some(DeviceProfile {
-                    gpu_busy_ns: Some(0.0),
+                    device_busy_ns: Some(0.0),
                     ..DeviceProfile::default()
                 }),
             ],
@@ -957,7 +957,7 @@ mod tests {
         let wall_ns = started.elapsed().as_secs_f64() * 1e9;
         let profile = device.take_profile().expect("a profiled device");
         let busy_ns = profile
-            .gpu_busy_ns
+            .device_busy_ns
             .expect("a profiled device measures GPU time");
         assert!(
             busy_ns > 0.0 && busy_ns <= wall_ns,
@@ -967,7 +967,7 @@ mod tests {
             profile.kernels.get("binary_add").copied(),
             Some(KernelProfile {
                 dispatch_count: 300,
-                gpu_ns: None,
+                device_ns: None,
             }),
             "steps mode batches dispatches and times no kernel"
         );
@@ -1019,10 +1019,10 @@ mod tests {
         let kernel_ns = profile
             .kernels
             .values()
-            .map(|timing| timing.gpu_ns.expect("every kernel is timed"))
+            .map(|timing| timing.device_ns.expect("every kernel is timed"))
             .collect::<Vec<_>>();
         let kernel_ns_sum = kernel_ns.iter().sum::<f64>();
-        let busy_ns = profile.gpu_busy_ns.expect("GPU busy time");
+        let busy_ns = profile.device_busy_ns.expect("GPU busy time");
         // Command buffers run one after another, so their times never overlap
         // and add up to the busy time, up to floating-point rounding.
         assert!(

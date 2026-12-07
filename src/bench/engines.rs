@@ -310,7 +310,7 @@ mod tests {
     ) -> ReportView {
         json!({
             "metadata": {
-                "device": "metal",
+                "device": "test-backend",
                 "device_name": "Apple M4 Pro",
                 "model_id": "meta-llama/Llama-3.2-3B-Instruct"
             },
