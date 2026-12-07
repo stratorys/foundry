@@ -3,6 +3,9 @@ pub enum BenchError {
     #[error("Benchmark holds neither prompt nor generated tokens.")]
     NoToken,
 
+    #[error("Chat prompt IDs do not match the prompt source and token count.")]
+    ChatPrompt,
+
     #[error("Drawing a random token ID failed.")]
     Random,
 

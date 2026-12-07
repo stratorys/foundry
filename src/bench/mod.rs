@@ -35,6 +35,7 @@ pub use self::engines::{
     EngineResult,
     compare_engine,
     read_llama_bench,
+    read_llama_server,
     read_mlx,
 };
 pub use self::error::BenchError;
@@ -75,6 +76,23 @@ pub struct BenchConfig {
     pub batch_size: NonZeroU32,
     pub seed: u64,
     pub profile: Option<ProfileMode>,
+    // Omitted for random prompts, so reports of the random scenario keep their
+    // schema.
+    #[serde(skip_serializing_if = "PromptSource::is_random")]
+    pub prompt_source: PromptSource,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptSource {
+    #[default]
+    Random,
+    // Token IDs of a rendered chat template, given by the caller.
+    Chat,
+}
+
+impl PromptSource {
+    fn is_random(&self) -> bool { *self == Self::Random }
 }
 
 /// Separate invocations prevent forward synchronization from perturbing
@@ -166,11 +184,12 @@ pub fn bench<D: Device, M: CausalLm<D>>(
     model: &M,
     vocab_size: NonZeroU32,
     config: &BenchConfig,
+    chat_prompt_ids: Option<&[u32]>,
 ) -> Result<Report, BenchError> {
     if config.prompt_token_count == 0 && config.new_token_count == 0 {
         return Err(BenchError::NoToken);
     }
-    let inputs = draw_inputs(config, vocab_size)?;
+    let inputs = draw_inputs(config, vocab_size, chat_prompt_ids)?;
     info!(message = "Starting the benchmark.", ?config);
     let warmup_start = Instant::now();
     let warmup = Duration::from_millis(config.warmup_ms);
@@ -221,6 +240,7 @@ pub fn bench<D: Device, M: CausalLm<D>>(
 fn draw_inputs(
     config: &BenchConfig,
     vocab_size: NonZeroU32,
+    chat_prompt_ids: Option<&[u32]>,
 ) -> Result<Inputs, BenchError> {
     let batch_size =
         NonZeroUsize::try_from(config.batch_size).map_err(|_| BenchError::BatchSizeOverflow)?;
@@ -232,7 +252,24 @@ fn draw_inputs(
             .collect::<Result<Vec<Vec<u32>>, BenchError>>()
     };
     let depth_ids = rows(config.depth_token_count)?;
-    let prompt_ids = rows(config.prompt_token_count)?;
+    let prompt_ids = match (config.prompt_source, chat_prompt_ids) {
+        (PromptSource::Random, None) => rows(config.prompt_token_count)?,
+        (PromptSource::Chat, Some(chat_prompt_ids))
+            if !chat_prompt_ids.is_empty()
+                && u32::try_from(chat_prompt_ids.len()).ok() == Some(config.prompt_token_count) =>
+        {
+            vec![chat_prompt_ids.to_vec(); batch_size.get()]
+        }
+        (PromptSource::Random | PromptSource::Chat, _) => {
+            error!(
+                message = "Chat prompt IDs do not match the prompt source and token count.",
+                prompt_source = ?config.prompt_source,
+                prompt_token_count = config.prompt_token_count,
+                chat_prompt_token_count = chat_prompt_ids.map(<[u32]>::len),
+            );
+            return Err(BenchError::ChatPrompt);
+        }
+    };
     let start_ids = if config.prompt_token_count == 0 {
         Some(token_ids(&mut rng, batch_size.get(), vocab_size)?)
     } else {
@@ -419,6 +456,7 @@ mod tests {
     use crate::bench::{
         BenchConfig,
         BenchError,
+        PromptSource,
         TimingScope,
         bench,
         draw_inputs,
@@ -453,6 +491,7 @@ mod tests {
         batch_size: NonZeroU32::MIN,
         seed: 7,
         profile: None,
+        prompt_source: PromptSource::Random,
     };
 
     #[test]
@@ -472,12 +511,81 @@ mod tests {
         let mut device = RecordingDevice::default();
         assert!(
             matches!(
-                bench(&mut device, &TestModel, NonZeroU32::MIN, &CONFIG),
+                bench(&mut device, &TestModel, NonZeroU32::MIN, &CONFIG, None),
                 Err(BenchError::NoToken)
             ),
             "empty benchmark rejected"
         );
         assert!(device.events.is_empty(), "reject before device work");
+    }
+
+    #[test]
+    fn chat_prompt_ids_are_used_for_every_sequence() {
+        let chat_config = |prompt_token_count| BenchConfig {
+            prompt_token_count,
+            new_token_count: 2,
+            depth_token_count: 1,
+            batch_size: NonZeroU32::MIN.saturating_add(1),
+            prompt_source: PromptSource::Chat,
+            ..CONFIG
+        };
+        let vocab_size = NonZeroU32::new(64).expect("64 is not zero");
+        let inputs = draw_inputs(&chat_config(3), vocab_size, Some(&[5, 6, 7]))
+            .expect("chat prompt matches its token count");
+        assert_eq!(
+            inputs.prompt_ids,
+            vec![vec![5, 6, 7], vec![5, 6, 7]],
+            "the same chat prompt in each sequence"
+        );
+        assert_eq!(
+            inputs.depth_ids.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, 1],
+            "depth stays random"
+        );
+        [
+            (chat_config(2), Some([5_u32, 6, 7].as_slice())),
+            (chat_config(0), Some([].as_slice())),
+            (chat_config(3), None),
+            (
+                BenchConfig {
+                    prompt_token_count: 3,
+                    ..CONFIG
+                },
+                Some([5_u32, 6, 7].as_slice()),
+            ),
+        ]
+        .into_iter()
+        .for_each(|(config, chat_prompt_ids)| {
+            assert_eq!(
+                draw_inputs(&config, vocab_size, chat_prompt_ids),
+                Err(BenchError::ChatPrompt),
+                "source {:?}, count {}, chat prompt {chat_prompt_ids:?}",
+                config.prompt_source,
+                config.prompt_token_count
+            );
+        });
+    }
+
+    #[test]
+    fn config_names_the_prompt_source_only_for_chat_prompts() {
+        let source = |prompt_source| {
+            serde_json::to_value(BenchConfig {
+                prompt_source,
+                ..CONFIG
+            })
+            .ok()
+            .and_then(|config| config.get("prompt_source").cloned())
+        };
+        assert_eq!(
+            source(PromptSource::Random),
+            None,
+            "random reports keep their schema"
+        );
+        assert_eq!(
+            source(PromptSource::Chat),
+            Some(serde_json::json!("chat")),
+            "chat reports name their source"
+        );
     }
 
     #[test]
@@ -490,8 +598,8 @@ mod tests {
                 batch_size: NonZeroU32::MIN.saturating_add(1),
                 ..CONFIG
             };
-            let inputs =
-                draw_inputs(&config, NonZeroU32::new(64).expect("vocabulary")).expect("inputs");
+            let inputs = draw_inputs(&config, NonZeroU32::new(64).expect("vocabulary"), None)
+                .expect("inputs");
             let lengths = |rows: &[Vec<u32>]| rows.iter().map(Vec::len).collect::<Vec<_>>();
             assert_eq!(
                 lengths(&inputs.depth_ids),
@@ -542,7 +650,7 @@ mod tests {
             depth_token_count: 4,
             ..CONFIG
         };
-        let draw = || draw_inputs(&config, NonZeroU32::new(64).expect("64 is not zero"));
+        let draw = || draw_inputs(&config, NonZeroU32::new(64).expect("64 is not zero"), None);
         assert_eq!(draw(), draw(), "seed 7 gives the same depth and prompt IDs");
     }
 
@@ -735,7 +843,7 @@ mod tests {
                         ..measured_config(4, output, scope)
                     };
                     let mut device = RecordingDevice::default();
-                    let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config)
+                    let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config, None)
                         .expect("benchmark");
                     let run = report.runs.first().expect("one run");
                     let output = usize::try_from(output).expect("small output");
@@ -828,8 +936,8 @@ mod tests {
                     depth_token_count: if prompt == 0 { 7 } else { 0 },
                     ..measured_config(prompt, output, scope)
                 };
-                let report =
-                    bench(&mut device, &TestModel, NonZeroU32::MIN, &config).expect("benchmark");
+                let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config, None)
+                    .expect("benchmark");
                 let run = report.runs.first().expect("one run");
                 let output = usize::try_from(output).expect("small output");
                 assert_eq!(run.token_ids, vec![vec![1; output]], "exact output count");
@@ -898,7 +1006,7 @@ mod tests {
         ] {
             let mut device = RecordingDevice::default();
             let config = measured_config(4, 1, scope);
-            bench(&mut device, &TestModel, NonZeroU32::MIN, &config).expect("benchmark");
+            bench(&mut device, &TestModel, NonZeroU32::MIN, &config, None).expect("benchmark");
             assert_eq!(
                 device.events, expected,
                 "synchronization boundaries for {scope:?}"
@@ -941,7 +1049,8 @@ mod tests {
                     &mut device,
                     &TestModel,
                     NonZeroU32::MIN,
-                    &measured_config(4, 1, TimingScope::Forward)
+                    &measured_config(4, 1, TimingScope::Forward),
+                    None,
                 )
                 .is_err(),
                 "sync failure {failure} propagates"
@@ -963,7 +1072,7 @@ mod tests {
                     run_count: NonZeroU32::MIN.saturating_add(2),
                     ..measured_config(4, 3, scope)
                 };
-                let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config)
+                let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config, None)
                     .expect("benchmark with scripted memory");
                 assert_eq!(
                     report
@@ -1015,7 +1124,7 @@ mod tests {
                         profile: enabled.then(DeviceProfile::default),
                         ..RecordingDevice::default()
                     };
-                    let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config)
+                    let report = bench(&mut device, &TestModel, NonZeroU32::MIN, &config, None)
                         .expect("benchmark");
                     let includes_selection = scope == TimingScope::Generation && output > 0;
                     let step_profile =
@@ -1097,7 +1206,8 @@ mod tests {
                     &mut device,
                     &TestModel,
                     NonZeroU32::MIN,
-                    &measured_config(4, 1, TimingScope::Generation)
+                    &measured_config(4, 1, TimingScope::Generation),
+                    None,
                 ),
                 Err(BenchError::MemoryPeakReset)
             ),

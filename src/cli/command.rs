@@ -28,6 +28,7 @@ use foundry::bench::{
     EngineResult,
     Metadata,
     Metric,
+    PromptSource,
     Report,
     ReportView,
     bench,
@@ -35,6 +36,7 @@ use foundry::bench::{
     compare_engine,
     git_commit,
     read_llama_bench,
+    read_llama_server,
     read_mlx,
 };
 use foundry::eval::{
@@ -59,6 +61,7 @@ use foundry::nn::{
     Device,
     ProfileMode,
 };
+use foundry::tokenizer::Tokenizer;
 use foundry::weights::Weights;
 use hf_hub::{
     HFClientSync,
@@ -72,6 +75,10 @@ use tracing::{
 };
 
 use crate::cli::error::CliError;
+use crate::cli::text::{
+    chat_prompt_ids,
+    now,
+};
 use crate::cli::{
     BenchArgs,
     BenchCompareArgs,
@@ -166,11 +173,48 @@ pub fn bench_command<D: Device>(
 ) -> Result<(), CliError> {
     let test_time = test_time()?;
     let git_commit = read_git_commit();
-    let (config, weights) = open_snapshot(&args.model)?;
+    let directory = resolve_snapshot(&args.model)?;
+    let (config, weights) = open_model(&directory)?;
     let metadata = metadata(&args.model, backend, &weights, test_time, git_commit)?;
     let vocab_size = vocab_size(&config)?;
+    let chat_prompt_ids = args
+        .prompt
+        .as_deref()
+        .map(|prompt| {
+            let tokenizer = Tokenizer::open(&directory).map_err(|error| {
+                error!(message = "Opening the tokenizer failed.", model = %args.model, %error);
+                CliError::Tokenizer
+            })?;
+            let prompt_ids = chat_prompt_ids(
+                &tokenizer,
+                &directory,
+                args.system.as_deref(),
+                prompt,
+                now()?,
+            )?;
+            check_token_ids(&prompt_ids, vocab_size)?;
+            Ok(prompt_ids)
+        })
+        .transpose()?;
+    let (prompt_token_count, prompt_source) = match (&chat_prompt_ids, args.prompt_tokens) {
+        (Some(prompt_ids), _) => {
+            let prompt_token_count = u32::try_from(prompt_ids.len()).map_err(|_| {
+                error!(
+                    message = "Chat prompt token count does not fit in u32.",
+                    prompt_tokens = prompt_ids.len()
+                );
+                CliError::SeqLenOverflow
+            })?;
+            (prompt_token_count, PromptSource::Chat)
+        }
+        (None, Some(prompt_token_count)) => (prompt_token_count, PromptSource::Random),
+        (None, None) => {
+            error!(message = "Benchmark needs prompt tokens or a chat prompt.");
+            return Err(CliError::Bench);
+        }
+    };
     let bench_config = BenchConfig {
-        prompt_token_count: args.prompt_tokens,
+        prompt_token_count,
         new_token_count: args.new_tokens,
         timing_scope: args.timing_scope,
         depth_token_count: args.depth,
@@ -180,11 +224,12 @@ pub fn bench_command<D: Device>(
         batch_size: args.batch_size,
         seed: args.seed,
         profile: args.profile,
+        prompt_source,
     };
     let mut device = open_device()?;
     let max_cache_len = [
         args.depth,
-        args.prompt_tokens,
+        prompt_token_count,
         bench_config.decode_step_count(),
     ]
     .into_iter()
@@ -209,7 +254,14 @@ pub fn bench_command<D: Device>(
         );
     }
     let llama = load_llama(&mut device, &args.model, &config, &weights, max_cache_len)?;
-    let report = bench(&mut device, &llama, vocab_size, &bench_config).map_err(|error| {
+    let report = bench(
+        &mut device,
+        &llama,
+        vocab_size,
+        &bench_config,
+        chat_prompt_ids.as_deref(),
+    )
+    .map_err(|error| {
         error!(message = "Benchmark failed.", model = %args.model, %error);
         CliError::Bench
     })?;
@@ -256,8 +308,11 @@ pub fn bench_compare_command(args: &BenchCompareArgs) -> Result<(), CliError> {
         );
         CliError::Incomparable
     })?;
-    let engine_readers: [(&Option<PathBuf>, EngineReader); 2] =
-        [(&args.mlx, read_mlx), (&args.llama_cpp, read_llama_bench)];
+    let engine_readers: [(&Option<PathBuf>, EngineReader); 3] = [
+        (&args.mlx, read_mlx),
+        (&args.llama_cpp, read_llama_bench),
+        (&args.llama_server, read_llama_server),
+    ];
     let engines = engine_readers
         .into_iter()
         .filter_map(|(path, reader)| path.as_deref().map(|path| (path, reader)))
@@ -378,7 +433,7 @@ fn write_engines(
 ) -> std::io::Result<()> {
     writeln!(
         out,
-        "{:<10} {:<28} {:>14} {:>15} {:>14} {:>15} {:>17}",
+        "{:<12} {:<28} {:>14} {:>15} {:>14} {:>15} {:>17}",
         "engine",
         "version",
         "prompt_tok/s",
@@ -393,7 +448,7 @@ fn write_engines(
     engines.iter().try_for_each(|engine| {
         writeln!(
             out,
-            "{:<10} {:<28} {:>14.2} {:>15} {:>14.2} {:>15} {:>17}",
+            "{:<12} {:<28} {:>14.2} {:>15} {:>14.2} {:>15} {:>17}",
             engine.result.engine.name(),
             engine.result.version,
             engine.result.prompt_tokens_per_s,
@@ -920,11 +975,11 @@ mod tests {
         assert_eq!(
             String::from_utf8(out),
             Ok(concat!(
-                "engine     version                        prompt_tok/s  foundry/engine   \
+                "engine       version                        prompt_tok/s  foundry/engine   \
                  decode_tok/s  foundry/engine peak_memory_bytes\n",
-                "mlx        mlx 0.32.0, mlx-lm 0.31.3            934.44           0.143          \
+                "mlx          mlx 0.32.0, mlx-lm 0.31.3            934.44           0.143          \
                  36.57           0.188        6780000000\n",
-                "llama.cpp  build 12977 (1579b0254)              977.65               -          \
+                "llama.cpp    build 12977 (1579b0254)              977.65               -          \
                  37.65           0.182                 -\n",
             )
             .to_owned()),

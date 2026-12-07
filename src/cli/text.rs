@@ -133,15 +133,32 @@ fn prompt_ids(
     if args.raw {
         return tokenizer.encode(&args.prompt, true).map_err(encode_error);
     }
+    chat_prompt_ids(
+        tokenizer,
+        directory,
+        args.system.as_deref(),
+        &args.prompt,
+        now,
+    )
+}
+
+pub(super) fn chat_prompt_ids(
+    tokenizer: &Tokenizer,
+    directory: &Path,
+    system: Option<&str>,
+    prompt: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<u32>, CliError> {
     let text = ChatTemplate::open(directory)
-        .and_then(|chat_template| {
-            chat_template.render(&messages(args.system.as_deref(), &args.prompt), true, now)
-        })
+        .and_then(|chat_template| chat_template.render(&messages(system, prompt), true, now))
         .map_err(|error| {
             error!(message = "Rendering the chat template failed.", %error);
             CliError::ChatTemplate
         })?;
-    tokenizer.encode(&text, false).map_err(encode_error)
+    tokenizer.encode(&text, false).map_err(|error| {
+        error!(message = "Encoding the prompt failed.", %error);
+        CliError::Tokenizer
+    })
 }
 
 fn messages(

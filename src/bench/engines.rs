@@ -17,6 +17,7 @@ const NS_PER_S: f64 = 1e9;
 pub enum Engine {
     Mlx,
     LlamaCpp,
+    LlamaServer,
 }
 
 impl Engine {
@@ -24,6 +25,7 @@ impl Engine {
         match self {
             Self::Mlx => "mlx",
             Self::LlamaCpp => "llama.cpp",
+            Self::LlamaServer => "llama-server",
         }
     }
 }
@@ -63,23 +65,27 @@ struct ConfigView {
     batch_size: u32,
 }
 
+// Per-run results written by mlx_bench.py and llama_server_bench.py. An engine
+// that reads a GGUF file has no Hugging Face model id.
 #[derive(Debug, Deserialize)]
-struct MlxReport {
+struct EngineRuns {
     engine: String,
-    model_id: String,
+    #[serde(default)]
+    model_id: Option<String>,
     versions: BTreeMap<String, String>,
     prompt_ids: Vec<u32>,
     new_token_count: u32,
-    runs: Vec<MlxRun>,
+    runs: Vec<EngineRun>,
 }
 
 // Durations follow Foundry's generation scope: the prompt step ends when the
-// first token is on the host; decode runs from there to the last token.
+// first token is sampled; decode runs from there to the last token.
 #[derive(Debug, Deserialize)]
-struct MlxRun {
+struct EngineRun {
     prompt_ns: u64,
     decode_ns: u64,
-    peak_memory_bytes: u64,
+    #[serde(default)]
+    peak_memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,19 +124,39 @@ pub fn read_mlx(
     json: &str,
     current: &ReportView,
 ) -> Result<EngineResult, BenchError> {
+    read_runs(json, current, Engine::Mlx)
+}
+
+pub fn read_llama_server(
+    json: &str,
+    current: &ReportView,
+) -> Result<EngineResult, BenchError> {
+    read_runs(json, current, Engine::LlamaServer)
+}
+
+fn read_runs(
+    json: &str,
+    current: &ReportView,
+    engine: Engine,
+) -> Result<EngineResult, BenchError> {
     let scenario = scenario(current)?;
-    let report: MlxReport = parse(json, Engine::Mlx)?;
+    let report: EngineRuns = parse(json, engine)?;
     let same_prompt =
         matches!(current.prompt_ids(), [prompt_ids] if *prompt_ids == report.prompt_ids);
-    if report.engine != Engine::Mlx.name()
-        || report.model_id != current.model_id()
+    let same_model = report
+        .model_id
+        .as_deref()
+        .is_none_or(|model_id| model_id == current.model_id());
+    if report.engine != engine.name()
+        || !same_model
         || report.new_token_count != scenario.new_token_count
         || !same_prompt
     {
         error!(
-            message = "MLX results do not follow the scenario of the Foundry report.",
+            message = "Engine results do not follow the scenario of the Foundry report.",
+            expected_engine = engine.name(),
             engine = report.engine,
-            model_id = report.model_id,
+            model_id = ?report.model_id,
             expected_model_id = current.model_id(),
             new_token_count = report.new_token_count,
             expected_new_token_count = scenario.new_token_count,
@@ -151,7 +177,10 @@ pub fn read_mlx(
         })
         .collect::<Option<Vec<(f64, f64)>>>()
         .ok_or_else(|| {
-            error!(message = "MLX results hold a zero duration.");
+            error!(
+                message = "Engine results hold a zero duration.",
+                engine = engine.name()
+            );
             BenchError::EngineSchema
         })?;
     let (prompt_rates, decode_rates): (Vec<f64>, Vec<f64>) = rates.into_iter().unzip();
@@ -162,14 +191,14 @@ pub fn read_mlx(
         .collect::<Vec<String>>()
         .join(", ");
     Ok(EngineResult {
-        engine: Engine::Mlx,
+        engine,
         version,
         prompt_tokens_per_s: median(&prompt_rates)?,
         decode_tokens_per_s: median(&decode_rates)?,
         peak_memory_bytes: report
             .runs
             .iter()
-            .map(|run| run.peak_memory_bytes)
+            .filter_map(|run| run.peak_memory_bytes)
             .max()
             .map(u64_to_f64),
     })
@@ -270,6 +299,7 @@ mod tests {
         EngineResult,
         compare_engine,
         read_llama_bench,
+        read_llama_server,
         read_mlx,
     };
     use crate::bench::error::BenchError;
@@ -409,6 +439,51 @@ mod tests {
             read_mlx("[]", &report(0, 1)),
             Err(BenchError::EngineSchema),
             "llama-bench array given as MLX results"
+        );
+    }
+
+    #[test]
+    fn llama_server_runs_have_no_model_id_and_no_memory_peak() {
+        let llama_server = json!({
+            "engine": "llama-server",
+            "gguf": "Llama-3.2-3B-Instruct-BF16.gguf",
+            "versions": {"llama.cpp": "build 12977 (1579b0254)"},
+            "prompt_ids": [10, 11, 12, 13],
+            "new_token_count": 3,
+            "runs": [
+                {"prompt_ns": 8_000_000, "decode_ns": 40_000_000, "token_ids": [1, 2, 3]},
+                {"prompt_ns": 16_000_000, "decode_ns": 80_000_000, "token_ids": [1, 2, 3]}
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            read_llama_server(&llama_server, &report(0, 1)),
+            Ok(EngineResult {
+                engine: Engine::LlamaServer,
+                version: "llama.cpp build 12977 (1579b0254)".to_owned(),
+                prompt_tokens_per_s: 375.0,
+                decode_tokens_per_s: 37.5,
+                peak_memory_bytes: None,
+            }),
+            "medians of 500 and 250 prompt tokens per second, 50 and 25 decode steps per second"
+        );
+        assert_eq!(
+            read_llama_server(&mlx(&[10, 11, 12, 13], 3), &report(0, 1)),
+            Err(BenchError::EngineMismatch),
+            "MLX results given as llama-server results"
+        );
+    }
+
+    #[test]
+    fn mlx_results_of_another_model_are_rejected() {
+        let other_model = mlx(&[10, 11, 12, 13], 3).replace(
+            "meta-llama/Llama-3.2-3B-Instruct",
+            "meta-llama/Llama-3.2-1B-Instruct",
+        );
+        assert_eq!(
+            read_mlx(&other_model, &report(0, 1)),
+            Err(BenchError::EngineMismatch),
+            "another model id"
         );
     }
 

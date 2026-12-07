@@ -242,6 +242,7 @@ mod tests {
         BenchError,
         DecodeSample,
         Metrics,
+        PromptSource,
         RunSamples,
         TimingScope,
     };
@@ -265,6 +266,7 @@ mod tests {
             batch_size: NonZeroU32::new(batch).expect("nonzero batch"),
             seed: 0,
             profile: None,
+            prompt_source: PromptSource::Random,
         }
     }
 

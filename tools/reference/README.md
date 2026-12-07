@@ -140,8 +140,43 @@ Measurement boundaries:
 | Foundry (`generation` scope) | Prompt tokens / prompt step, including greedy selection and readback of the first token. | Decode steps / sum of decode steps, each including selection and readback. | Metal allocations, including weights. |
 | MLX (`mlx_bench.py`) | Prompt tokens / time from the call of `generate_step` to the first token on the host. | (new tokens - 1) / time from the first to the last token on the host. `generate_step` overlaps each step with the next one and computes one step past the last token. | `mx.get_peak_memory()`, reset before each run, including weights. |
 | llama.cpp (`llama-bench`) | Median of `samples_ts` of the prompt test at depth 0. | Median of `samples_ts` of the 128-token generation test at depth 512, the contexts of Foundry's decode steps. Sampling and readback are excluded. | Not reported. |
+| llama.cpp (`llama-server`, section 6) | Prompt tokens / `timings.prompt_ms`, the prompt evaluation. | (new tokens - 1) / `timings.predicted_ms`, from the first sampled token to the last one. | Not reported. |
 
 The rates of every engine are medians of per-run rates, like Foundry's p50.
+
+## 6. Chat scenario
+
+The chat scenario replaces the random prompt with a user message rendered with the model's chat
+template, as `foundry generate` does, and today's UTC date. Foundry decodes greedily and ignores
+EOS, so every engine produces exactly `--new-tokens` tokens. Use a new results directory:
+
+```sh
+./target/release/foundry bench --model meta-llama/Llama-3.2-3B-Instruct --prompt "Explain why the sky is blue." --new-tokens 128 --timing-scope generation --warmup-runs 1 --warmup-ms 0 --runs 10 --out "$OUT"
+```
+
+`--prompt` replaces `--prompt-tokens`; `--system` adds a system message. The report records
+`"prompt_source": "chat"` in `config`, the rendered prompt IDs in `prompt_ids`, and the prompt
+token count in `config.prompt_token_count`. Reports of the random scenario omit `prompt_source`.
+
+MLX and llama-server read the prompt IDs from the report, so all engines process the same tokens:
+
+```sh
+HF_HUB_OFFLINE=1 uv run --script tools/reference/mlx_bench.py --report "$OUT/report.json" --out "$OUT"
+
+uv run --script tools/reference/llama_server_bench.py --report "$OUT/report.json" --gguf /path/to/Llama-3.2-3B-Instruct-BF16.gguf --out "$OUT"
+
+./target/release/foundry bench-compare --baseline benchmarks/<chat baseline>/report.json --current "$OUT/report.json" --mlx "$OUT/mlx.json" --llama-server "$OUT/llama_server.json"
+```
+
+`llama_server_bench.py` checks that `llama-server` is at commit `1579b0254`, starts it on
+`127.0.0.1:8089` (`--port` to change it) with one slot and a context of prompt plus new tokens,
+and sends the prompt IDs to `/completion` with `temperature` 0, `ignore_eos` and no prompt cache.
+It fails unless the server reports exactly the prompt and new token counts, and records the
+generated IDs of each run in `llama_server.json`. `llama-bench` cannot take prompt IDs, so
+`--llama-cpp` applies only to the synthetic scenario.
+
+The template date changes the prompt IDs from one day to the next, but not their count with
+Llama 3.2's date format, so `bench-compare` still compares chat reports of different days.
 
 ## Common metrics
 

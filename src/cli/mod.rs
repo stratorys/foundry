@@ -209,9 +209,23 @@ pub struct BenchArgs {
     model: ModelId,
     #[arg(
         long,
-        help = "Prompt tokens processed in one prefill; 0 benchmarks generation only."
+        required_unless_present = "prompt",
+        conflicts_with = "prompt",
+        help = "Random prompt tokens processed in one prefill; 0 benchmarks generation only."
     )]
-    prompt_tokens: u32,
+    prompt_tokens: Option<u32>,
+    #[arg(
+        long,
+        help = "User message rendered with the chat template, instead of random prompt tokens."
+    )]
+    prompt: Option<String>,
+    #[arg(
+        long,
+        requires = "prompt",
+        conflicts_with = "prompt_tokens",
+        help = "System message, placed before the user message of --prompt."
+    )]
+    system: Option<String>,
     #[arg(
         long,
         help = "Exactly N new tokens, including the prefill output; 0 measures only prompt \
@@ -287,6 +301,12 @@ pub struct BenchCompareArgs {
                 report's scenario."
     )]
     llama_cpp: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "llama-server results written by tools/reference/llama_server_bench.py from the \
+                current report."
+    )]
+    llama_server: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -507,7 +527,9 @@ mod tests {
                     owner: "a".to_owned(),
                     name: "b".to_owned()
                 },
-                prompt_tokens: 512,
+                prompt_tokens: Some(512),
+                prompt: None,
+                system: None,
                 new_tokens: 128,
                 timing_scope: TimingScope::Generation,
                 depth: 0,
@@ -583,6 +605,7 @@ mod tests {
                     .expect("threshold is a valid percentage"),
                 mlx: None,
                 llama_cpp: None,
+                llama_server: None,
             })
         };
         assert_eq!(
@@ -614,6 +637,47 @@ mod tests {
     }
 
     #[test]
+    fn bench_parses_a_chat_prompt_instead_of_prompt_tokens() {
+        let chat = Cli::try_parse_from([
+            "foundry",
+            "bench",
+            "--model",
+            "a/b",
+            "--prompt",
+            "Name three prime numbers.",
+            "--system",
+            "Be brief.",
+            "--new-tokens",
+            "128",
+            "--out",
+            "r",
+        ])
+        .map(|cli| match cli.command {
+            Command::Bench(args) => Some((args.prompt_tokens, args.prompt, args.system)),
+            Command::Download {
+                ..
+            }
+            | Command::Run {
+                ..
+            }
+            | Command::Generate(_)
+            | Command::Chat(_)
+            | Command::BenchCompare(_)
+            | Command::Eval(_) => None,
+        })
+        .map_err(|e| e.kind());
+        assert_eq!(
+            chat,
+            Ok(Some((
+                None,
+                Some("Name three prime numbers.".to_owned()),
+                Some("Be brief.".to_owned())
+            ))),
+            "chat prompt and system message without prompt tokens"
+        );
+    }
+
+    #[test]
     fn bench_rejects_missing_arguments() {
         for (options, expected) in [
             (
@@ -621,6 +685,19 @@ mod tests {
                 ErrorKind::MissingRequiredArgument,
             ),
             ("--out r", ErrorKind::MissingRequiredArgument),
+            ("--new-tokens 1 --out r", ErrorKind::MissingRequiredArgument),
+            (
+                "--prompt-tokens 1 --prompt hi --new-tokens 1 --out r",
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                "--prompt-tokens 1 --system be --new-tokens 1 --out r",
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                "--system be --new-tokens 1 --out r",
+                ErrorKind::MissingRequiredArgument,
+            ),
         ] {
             let cli = Cli::try_parse_from(
                 "foundry bench --model a/b"
