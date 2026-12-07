@@ -91,6 +91,58 @@ or whose baseline is zero, is `not comparable` and does not fail. The threshold 
 Reports written before the `metrics.*_tokens_per_s` fields existed, such as
 `benchmarks/20261018T165910Z-llama-3.2-3b-metal/report.json`, are rejected.
 
+## 5. Compare with MLX and llama.cpp
+
+Both engines run the scenario of the Foundry report written in step 3, on the same machine.
+Run them one at a time, after Foundry, with no other heavy workload.
+
+MLX reads the model, prompt IDs, new token count, warmup and run counts from the Foundry report,
+so the prompt is the same token for token:
+
+```sh
+HF_HUB_OFFLINE=1 uv run --script tools/reference/mlx_bench.py --report "$OUT/report.json" --out "$OUT"
+```
+
+llama.cpp needs `llama-bench` at commit `1579b0254` (Homebrew `llama.cpp` 1.1.1; the script
+checks it) and the BF16 GGUF of the same model, downloaded once:
+
+```sh
+brew install llama.cpp
+uvx --from huggingface-hub==1.30.0 hf download unsloth/Llama-3.2-3B-Instruct-GGUF Llama-3.2-3B-Instruct-BF16.gguf --revision e7d0997e49c9cb00d88b4c1a6a16aa894b0bbc31
+```
+
+The download prints the path of the GGUF file. Pass it to the script:
+
+```sh
+tools/reference/llama_cpp_bench.sh /path/to/Llama-3.2-3B-Instruct-BF16.gguf "$OUT"
+```
+
+The script runs 512-token prompt and 128-token generation tests at depths 0 and 512, ten
+repetitions each, and writes the raw `llama-bench -o json` output. It supports only the 512/128
+synthetic scenario.
+
+Then compare all engines with the current report:
+
+```sh
+./target/release/foundry bench-compare --baseline benchmarks/<baseline>/report.json --current "$OUT/report.json" --mlx "$OUT/mlx.json" --llama-cpp "$OUT/llama_cpp.json"
+```
+
+After the regression table, one row per engine gives its median prompt and decode rates, the
+Foundry median divided by the engine median (`foundry/engine`, above 1 when Foundry is faster),
+and the engine's peak memory when it reports one. The engine results must follow the current
+report's scenario: batch 1, depth 0, a prompt and at least two new tokens; MLX must also have
+the same model, prompt IDs and new token count. Otherwise the command fails.
+
+Measurement boundaries:
+
+| Engine | Prompt rate | Decode rate | Peak memory |
+|---|---|---|---|
+| Foundry (`generation` scope) | Prompt tokens / prompt step, including greedy selection and readback of the first token. | Decode steps / sum of decode steps, each including selection and readback. | Metal allocations, including weights. |
+| MLX (`mlx_bench.py`) | Prompt tokens / time from the call of `generate_step` to the first token on the host. | (new tokens - 1) / time from the first to the last token on the host. `generate_step` overlaps each step with the next one and computes one step past the last token. | `mx.get_peak_memory()`, reset before each run, including weights. |
+| llama.cpp (`llama-bench`) | Median of `samples_ts` of the prompt test at depth 0. | Median of `samples_ts` of the 128-token generation test at depth 512, the contexts of Foundry's decode steps. Sampling and readback are excluded. | Not reported. |
+
+The rates of every engine are medians of per-run rates, like Foundry's p50.
+
 ## Common metrics
 
 All measurements in `report.json` come from Foundry. One `metrics` object contains the
@@ -257,8 +309,8 @@ commands. Matching metric names alone do not establish equal measurement boundar
 | Engine / reference | Common quantities to compare | Boundary to check |
 |---|---|---|
 | [ZML](https://github.com/zml/zml/tree/master/examples) | Loading/execution latency and generation throughput from the chosen example. | Compilation, weight loading and execution are separate phases; identify what the selected example times. |
-| [llama.cpp `llama-bench`](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md) | Prompt/decode or combined processed-token throughput, run latencies, dispersion. | `llama-bench` excludes sampling; Foundry host steps include it. Use forward scope for comparison; verify the remaining input-preparation and synchronization boundaries. |
-| [MLX-LM benchmark](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/benchmark.py) | Prompt throughput, generation throughput, peak memory. | Check the first-token numerator, final forward, synchronization and memory allocator scope in the pinned version. |
+| [llama.cpp `llama-bench`](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md) | Prompt/decode or combined processed-token throughput, run latencies, dispersion. | `llama-bench` excludes sampling; Foundry host steps include it. Section 5 compares it with the `generation` scope; use a `forward` scope report to exclude selection and readback from Foundry too. |
+| [MLX-LM benchmark](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/benchmark.py) | Prompt throughput, generation throughput, peak memory. | `mlx_lm.benchmark` divides N tokens by the time after the first one (N - 1 steps) and draws its own random prompt. Section 5 uses `mlx_bench.py` instead, with Foundry's definitions and prompt IDs. |
 | [Candle Llama example](https://github.com/huggingface/candle/blob/main/candle-examples/examples/llama/main.rs) | Generation throughput and output counts. | Check whether prefill/first output and decoding or printing are included. |
 | [vLLM benchmarks](https://github.com/vllm-project/vllm/tree/main/vllm/benchmarks) | Local latency and input/output throughput; first-token latency, TPOT and ITL. | Use a local benchmark for local inference comparisons. Client/server measurements include additional work. |
 | [SGLang benchmarks](https://docs.sglang.ai/developer_guide/bench_serving) | Latency and input/output throughput; first-token latency, TPOT and ITL. | Separate engine execution from streaming-client latency and concurrent serving throughput. |

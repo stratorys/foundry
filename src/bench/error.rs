@@ -41,4 +41,10 @@ pub enum BenchError {
 
     #[error("Regression threshold is not a percentage in [0, 100).")]
     RegressionThreshold,
+
+    #[error("Engine results do not follow the expected format.")]
+    EngineSchema,
+
+    #[error("Engine results do not follow the scenario of the Foundry report.")]
+    EngineMismatch,
 }

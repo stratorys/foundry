@@ -15,9 +15,26 @@ const PERCENT: f64 = 100.0;
 pub struct ReportView {
     metadata: MetadataView,
     config: Value,
+    prompt_ids: Vec<Vec<u32>>,
     metrics: MetricsView,
     #[serde(default)]
     peak_memory_bytes: Option<f64>,
+}
+
+impl ReportView {
+    pub(super) fn model_id(&self) -> &str { &self.metadata.model_id }
+
+    pub(super) fn config(&self) -> &Value { &self.config }
+
+    pub(super) fn prompt_ids(&self) -> &[Vec<u32>] { &self.prompt_ids }
+
+    pub(super) fn prompt_tokens_per_s_p50(&self) -> Option<f64> {
+        self.metrics.prompt_tokens_per_s.map(|summary| summary.p50)
+    }
+
+    pub(super) fn decode_tokens_per_s_p50(&self) -> Option<f64> {
+        self.metrics.decode_tokens_per_s.map(|summary| summary.p50)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -251,6 +268,7 @@ mod tests {
                 "model_parameter_count": 3_212_749_824_u64
             },
             "config": {"prompt_token_count": 512, "new_token_count": 128, "seed": 0},
+            "prompt_ids": [[1, 2, 3]],
             "metrics": {
                 "prompt_tokens_per_s": prompt_p50.map(|p50| json!({"p50": p50, "mean": p50})),
                 "decode_tokens_per_s": decode_p50.map(|p50| json!({"p50": p50, "mean": p50}))

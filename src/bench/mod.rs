@@ -1,4 +1,5 @@
 mod compare;
+mod engines;
 mod error;
 mod metadata;
 mod metrics;
@@ -27,6 +28,14 @@ pub use self::compare::{
     ReportView,
     Verdict,
     compare,
+};
+pub use self::engines::{
+    Engine,
+    EngineComparison,
+    EngineResult,
+    compare_engine,
+    read_llama_bench,
+    read_mlx,
 };
 pub use self::error::BenchError;
 pub use self::metadata::{

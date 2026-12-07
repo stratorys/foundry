@@ -22,14 +22,20 @@ use chrono::{
 };
 use foundry::bench::{
     BenchConfig,
+    BenchError,
     Comparison,
+    EngineComparison,
+    EngineResult,
     Metadata,
     Metric,
     Report,
     ReportView,
     bench,
     compare,
+    compare_engine,
     git_commit,
+    read_llama_bench,
+    read_mlx,
 };
 use foundry::eval::{
     BaselineReport,
@@ -250,10 +256,35 @@ pub fn bench_compare_command(args: &BenchCompareArgs) -> Result<(), CliError> {
         );
         CliError::Incomparable
     })?;
-    write_comparison(&mut std::io::stdout().lock(), &comparison).map_err(|error| {
-        error!(message = "Writing the comparison to stdout failed.", %error);
-        CliError::Output
-    })?;
+    let engine_readers: [(&Option<PathBuf>, EngineReader); 2] =
+        [(&args.mlx, read_mlx), (&args.llama_cpp, read_llama_bench)];
+    let engines = engine_readers
+        .into_iter()
+        .filter_map(|(path, reader)| path.as_deref().map(|path| (path, reader)))
+        .map(|(path, reader)| {
+            let result = reader(&read_bounded_text(path)?, &current).map_err(|error| {
+                error!(
+                    message = "Engine results cannot be compared with the current report.",
+                    path = %path.display(),
+                    %error,
+                );
+                CliError::Incomparable
+            })?;
+            Ok(compare_engine(&current, result))
+        })
+        .collect::<Result<Vec<EngineComparison>, CliError>>()?;
+    let mut stdout = std::io::stdout().lock();
+    write_comparison(&mut stdout, &comparison)
+        .and_then(|()| {
+            if engines.is_empty() {
+                return Ok(());
+            }
+            writeln!(stdout).and_then(|()| write_engines(&mut stdout, &engines))
+        })
+        .map_err(|error| {
+            error!(message = "Writing the comparison to stdout failed.", %error);
+            CliError::Output
+        })?;
     let max_regression_percent = args.max_regression.percent();
     if comparison.has_regression() {
         error!(
@@ -269,7 +300,20 @@ pub fn bench_compare_command(args: &BenchCompareArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+type EngineReader = fn(&str, &ReportView) -> Result<EngineResult, BenchError>;
+
 fn read_report_view(path: &Path) -> Result<ReportView, CliError> {
+    read_bounded_text(path)?.parse().map_err(|error| {
+        error!(
+            message = "Reading a benchmark report failed.",
+            path = %path.display(),
+            %error,
+        );
+        CliError::ReportRead
+    })
+}
+
+fn read_bounded_text(path: &Path) -> Result<String, CliError> {
     let read_error = |error: &dyn std::error::Error| {
         error!(
             message = "Reading a benchmark report failed.",
@@ -289,11 +333,11 @@ fn read_report_view(path: &Path) -> Result<ReportView, CliError> {
         );
         return Err(CliError::ReportRead);
     }
-    let mut json = String::new();
+    let mut text = String::new();
     file.take(MAX_REPORT_BYTES)
-        .read_to_string(&mut json)
+        .read_to_string(&mut text)
         .map_err(|error| read_error(&error))?;
-    json.parse().map_err(|error| read_error(&error))
+    Ok(text)
 }
 
 fn write_comparison(
@@ -324,6 +368,41 @@ fn write_comparison(
             value(metric.current),
             change,
             metric.verdict.name(),
+        )
+    })
+}
+
+fn write_engines(
+    out: &mut impl Write,
+    engines: &[EngineComparison],
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{:<10} {:<28} {:>14} {:>15} {:>14} {:>15} {:>17}",
+        "engine",
+        "version",
+        "prompt_tok/s",
+        "foundry/engine",
+        "decode_tok/s",
+        "foundry/engine",
+        "peak_memory_bytes"
+    )?;
+    let optional = |value: Option<f64>, format: fn(f64) -> String| {
+        value.map_or_else(|| "-".to_owned(), format)
+    };
+    engines.iter().try_for_each(|engine| {
+        writeln!(
+            out,
+            "{:<10} {:<28} {:>14.2} {:>15} {:>14.2} {:>15} {:>17}",
+            engine.result.engine.name(),
+            engine.result.version,
+            engine.result.prompt_tokens_per_s,
+            optional(engine.prompt_ratio, |ratio| format!("{ratio:.3}")),
+            engine.result.decode_tokens_per_s,
+            optional(engine.decode_ratio, |ratio| format!("{ratio:.3}")),
+            optional(engine.result.peak_memory_bytes, |bytes| format!(
+                "{bytes:.0}"
+            )),
         )
     })
 }
@@ -688,6 +767,9 @@ mod tests {
 
     use foundry::bench::{
         Comparison,
+        Engine,
+        EngineComparison,
+        EngineResult,
         Metric,
         MetricComparison,
         Verdict,
@@ -699,6 +781,7 @@ mod tests {
         check_token_ids,
         download_failed,
         write_comparison,
+        write_engines,
         write_token_ids,
     };
     use crate::cli::error::CliError;
@@ -803,6 +886,49 @@ mod tests {
             )
             .to_owned()),
             "one aligned row per metric"
+        );
+    }
+
+    #[test]
+    fn engine_table_lists_each_engine_with_its_ratios() {
+        let engines = [
+            EngineComparison {
+                result: EngineResult {
+                    engine: Engine::Mlx,
+                    version: "mlx 0.32.0, mlx-lm 0.31.3".to_owned(),
+                    prompt_tokens_per_s: 934.442,
+                    decode_tokens_per_s: 36.571,
+                    peak_memory_bytes: Some(6_780_000_000.0),
+                },
+                prompt_ratio: Some(0.142_6),
+                decode_ratio: Some(0.187_8),
+            },
+            EngineComparison {
+                result: EngineResult {
+                    engine: Engine::LlamaCpp,
+                    version: "build 12977 (1579b0254)".to_owned(),
+                    prompt_tokens_per_s: 977.65,
+                    decode_tokens_per_s: 37.65,
+                    peak_memory_bytes: None,
+                },
+                prompt_ratio: None,
+                decode_ratio: Some(0.182_4),
+            },
+        ];
+        let mut out = Vec::new();
+        write_engines(&mut out, &engines).expect("writing to a vector succeeds");
+        assert_eq!(
+            String::from_utf8(out),
+            Ok(concat!(
+                "engine     version                        prompt_tok/s  foundry/engine   \
+                 decode_tok/s  foundry/engine peak_memory_bytes\n",
+                "mlx        mlx 0.32.0, mlx-lm 0.31.3            934.44           0.143          \
+                 36.57           0.188        6780000000\n",
+                "llama.cpp  build 12977 (1579b0254)              977.65               -          \
+                 37.65           0.182                 -\n",
+            )
+            .to_owned()),
+            "one aligned row per engine"
         );
     }
 }

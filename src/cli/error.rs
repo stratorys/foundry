@@ -91,7 +91,7 @@ pub enum CliError {
     #[error("Reading a benchmark report failed.")]
     ReportRead,
 
-    #[error("Benchmark reports cannot be compared.")]
+    #[error("Benchmark results cannot be compared.")]
     Incomparable,
 
     #[error("A throughput regressed beyond the threshold.")]

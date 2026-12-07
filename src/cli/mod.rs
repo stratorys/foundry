@@ -276,6 +276,17 @@ pub struct BenchCompareArgs {
         help = "Largest drop of a median throughput, in percent of the baseline, that passes."
     )]
     max_regression: RegressionThreshold,
+    #[arg(
+        long,
+        help = "MLX results written by tools/reference/mlx_bench.py from the current report."
+    )]
+    mlx: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "llama-bench JSON written by tools/reference/llama_cpp_bench.sh on the current \
+                report's scenario."
+    )]
+    llama_cpp: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq, Args)]
@@ -570,6 +581,8 @@ mod tests {
                 current: PathBuf::from("b/report.json"),
                 max_regression: RegressionThreshold::try_from(max_regression)
                     .expect("threshold is a valid percentage"),
+                mlx: None,
+                llama_cpp: None,
             })
         };
         assert_eq!(
