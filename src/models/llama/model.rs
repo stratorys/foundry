@@ -2,7 +2,6 @@ use std::num::NonZeroUsize;
 
 use tracing::error;
 
-use crate::models::CausalLm;
 use crate::models::llama::attention::LlamaAttention;
 use crate::models::llama::error::tensor_failed;
 use crate::models::llama::mlp::LlamaMlp;
@@ -11,6 +10,10 @@ use crate::models::llama::weights::load_tensor;
 use crate::models::llama::{
     LlamaConfig,
     LlamaError,
+};
+use crate::models::{
+    CausalLm,
+    StepInputs,
 };
 use crate::nn::{
     DType,
@@ -89,30 +92,38 @@ impl<D: Device> CausalLm<D> for LlamaForCausalLm<D> {
         .map_err(tensor_failed)
     }
 
+    fn step_inputs(
+        &self,
+        device: &mut D,
+        past_seen_tokens: usize,
+        seq_len: usize,
+    ) -> Result<StepInputs<D>, Self::Error> {
+        let max_cache_len = self.model.max_cache_len;
+        check_step(past_seen_tokens, seq_len, max_cache_len)?;
+        Ok(StepInputs {
+            position_ids: position_ids(device, past_seen_tokens, seq_len).map_err(tensor_failed)?,
+            attention_mask: create_causal_mask(device, past_seen_tokens, seq_len, max_cache_len)
+                .map_err(tensor_failed)?,
+        })
+    }
+
     fn forward(
         &self,
         device: &mut D,
         input_ids: &Tensor<D>,
+        step: &StepInputs<D>,
         past_key_values: &mut Self::Cache,
-        past_seen_tokens: usize,
         logits_to_keep: usize,
     ) -> Result<Tensor<D>, Self::Error> {
         let seq_len = check_forward(
             input_ids.shape().dims(),
-            past_seen_tokens,
-            self.model.max_cache_len,
+            step.position_ids.shape().numel(),
             past_key_values.num_layers(),
             self.model.layers.len(),
         )?;
         let hidden_states = self
             .model
-            .forward(
-                device,
-                input_ids,
-                past_key_values,
-                past_seen_tokens,
-                seq_len,
-            )
+            .forward(device, input_ids, step, past_key_values)
             .map_err(tensor_failed)?;
         let (start, kept) = logits_range(seq_len, logits_to_keep);
         hidden_states
@@ -169,14 +180,13 @@ impl<D: Device> LlamaModel<D> {
         &self,
         device: &mut D,
         input_ids: &Tensor<D>,
+        step: &StepInputs<D>,
         past_key_values: &mut StaticCache<D>,
-        past_seen_tokens: usize,
-        seq_len: usize,
     ) -> Result<Tensor<D>, TensorError> {
-        let position_ids = position_ids(device, past_seen_tokens, seq_len)?;
-        let attention_mask = create_causal_mask(device, past_seen_tokens, seq_len)?;
+        // The first position is where this step writes into the cache.
+        let cache_position = step.position_ids.narrow(0, 0, 1)?;
         let inputs_embeds = self.embed_tokens.forward(device, input_ids)?;
-        let [cos, sin] = self.rotary_emb.forward(device, &position_ids)?;
+        let [cos, sin] = self.rotary_emb.forward(device, &step.position_ids)?;
         let hidden_states =
             self.layers
                 .iter()
@@ -185,9 +195,9 @@ impl<D: Device> LlamaModel<D> {
                         device,
                         &hidden_states,
                         [&cos, &sin],
-                        &attention_mask,
+                        &step.attention_mask,
                         past_key_values,
-                        past_seen_tokens,
+                        &cache_position,
                     )
                 })?;
         self.norm.forward(device, &hidden_states)
@@ -258,7 +268,7 @@ impl<D: Device> LlamaDecoderLayer<D> {
         position_embeddings: [&Tensor<D>; 2],
         attention_mask: &Tensor<D>,
         past_key_values: &mut StaticCache<D>,
-        past_seen_tokens: usize,
+        cache_position: &Tensor<D>,
     ) -> Result<Tensor<D>, TensorError> {
         let normed = self.input_layernorm.forward(device, hidden_states)?;
         let attn_output = self.self_attn.forward(
@@ -267,7 +277,7 @@ impl<D: Device> LlamaDecoderLayer<D> {
             position_embeddings,
             attention_mask,
             past_key_values,
-            past_seen_tokens,
+            cache_position,
         )?;
         let hidden_states = hidden_states.add(device, &attn_output)?;
         let normed = self
@@ -310,10 +320,31 @@ fn load_rms_norm<D: Device, S: AsRef<[u8]>>(
     RmsNorm::new(device, weight, config.rms_norm_eps()).map_err(tensor_failed)
 }
 
+fn check_step(
+    past_seen_tokens: usize,
+    seq_len: usize,
+    max_cache_len: usize,
+) -> Result<(), LlamaError> {
+    if seq_len == 0 {
+        error!(message = "Forward input holds no token.", seq_len);
+        return Err(LlamaError::EmptyInput);
+    }
+    past_seen_tokens
+        .checked_add(seq_len)
+        .filter(|&kv_length| kv_length <= max_cache_len)
+        .ok_or_else(|| {
+            error!(
+                message = "Tokens exceed the cache length.",
+                past_seen_tokens, seq_len, max_cache_len,
+            );
+            LlamaError::CacheOverflow
+        })?;
+    Ok(())
+}
+
 fn check_forward(
     dims: &[usize],
-    past_seen_tokens: usize,
-    max_cache_len: usize,
+    step_len: usize,
     cache_count: usize,
     layer_count: usize,
 ) -> Result<usize, LlamaError> {
@@ -328,16 +359,13 @@ fn check_forward(
         );
         return Err(LlamaError::EmptyInput);
     }
-    past_seen_tokens
-        .checked_add(seq_len)
-        .filter(|&kv_length| kv_length <= max_cache_len)
-        .ok_or_else(|| {
-            error!(
-                message = "Tokens exceed the cache length.",
-                past_seen_tokens, seq_len, max_cache_len,
-            );
-            LlamaError::CacheOverflow
-        })?;
+    if seq_len != step_len {
+        error!(
+            message = "Step inputs were built for another token count.",
+            seq_len, step_len,
+        );
+        return Err(LlamaError::StepMismatch);
+    }
     if cache_count != layer_count {
         error!(
             message = "Layer cache count does not match the layer count.",
@@ -372,6 +400,7 @@ mod tests {
     use crate::models::llama::LlamaError;
     use crate::models::llama::model::{
         check_forward,
+        check_step,
         logits_range,
         module_atol,
     };
@@ -395,38 +424,58 @@ mod tests {
     }
 
     #[test]
-    fn check_forward_accepts_whole_batches_that_fit_the_cache() {
+    fn check_step_accepts_tokens_up_to_the_cache_end() {
         assert_eq!(
-            [
-                check_forward(&[2, 3], 4, 8, 2, 2),
-                check_forward(&[2, 3], 5, 8, 2, 2)
-            ],
-            [Ok(3), Ok(3)],
-            "two sequences of three tokens from position 4, then up to the cache end"
+            [check_step(4, 3, 8), check_step(5, 3, 8)],
+            [Ok(()), Ok(())],
+            "three tokens from position 4, then up to the cache end"
         );
     }
 
     #[test]
-    fn check_forward_rejects_invalid_steps() {
+    fn check_step_rejects_empty_and_overflowing_steps() {
         assert_eq!(
             [
-                check_forward(&[6], 0, 8, 2, 2),
-                check_forward(&[2, 0], 0, 8, 2, 2),
-                check_forward(&[0, 3], 0, 8, 2, 2),
-                check_forward(&[2, 3], 6, 8, 2, 2),
-                check_forward(&[2, 3], usize::MAX, usize::MAX, 2, 2),
-                check_forward(&[2, 3], 0, 8, 1, 2),
+                check_step(0, 0, 8),
+                check_step(6, 3, 8),
+                check_step(usize::MAX, 3, usize::MAX),
+            ],
+            [
+                Err(LlamaError::EmptyInput),
+                Err(LlamaError::CacheOverflow),
+                Err(LlamaError::CacheOverflow),
+            ],
+            "no token, past the cache end, position overflow"
+        );
+    }
+
+    #[test]
+    fn check_forward_accepts_whole_batches_matching_the_step() {
+        assert_eq!(
+            check_forward(&[2, 3], 3, 2, 2),
+            Ok(3),
+            "two sequences of three tokens with step inputs for three tokens"
+        );
+    }
+
+    #[test]
+    fn check_forward_rejects_invalid_inputs() {
+        assert_eq!(
+            [
+                check_forward(&[6], 6, 2, 2),
+                check_forward(&[2, 0], 0, 2, 2),
+                check_forward(&[0, 3], 3, 2, 2),
+                check_forward(&[2, 3], 1, 2, 2),
+                check_forward(&[2, 3], 3, 1, 2),
             ],
             [
                 Err(LlamaError::InputIdsShape),
                 Err(LlamaError::EmptyInput),
                 Err(LlamaError::EmptyInput),
-                Err(LlamaError::CacheOverflow),
-                Err(LlamaError::CacheOverflow),
+                Err(LlamaError::StepMismatch),
                 Err(LlamaError::CacheLayerCount),
             ],
-            "flat ids, no position, no sequence, past the cache end, position overflow, missing \
-             layer cache"
+            "flat ids, no position, no sequence, step inputs for one token, missing layer cache"
         );
     }
 

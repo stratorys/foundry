@@ -44,7 +44,7 @@ impl<D: Device> StaticCache<D> {
         key_states: &Tensor<D>,
         value_states: &Tensor<D>,
         layer_idx: usize,
-        past_seen_tokens: usize,
+        cache_position: &Tensor<D>,
     ) -> Result<[Tensor<D>; 2], TensorError> {
         if key_states.shape() != value_states.shape() {
             error!(
@@ -70,13 +70,11 @@ impl<D: Device> StaticCache<D> {
             );
             return Err(TensorError::CacheLayerOutOfRange);
         };
-        keys.slice_scatter(device, key_states, SEQ_DIM, past_seen_tokens)?;
-        values.slice_scatter(device, value_states, SEQ_DIM, past_seen_tokens)?;
-        let kv_length = past_seen_tokens.saturating_add(key_states.shape().size(SEQ_DIM)?);
-        Ok([
-            keys.narrow(SEQ_DIM, 0, kv_length)?,
-            values.narrow(SEQ_DIM, 0, kv_length)?,
-        ])
+        keys.slice_scatter(device, key_states, SEQ_DIM, cache_position)?;
+        values.slice_scatter(device, value_states, SEQ_DIM, cache_position)?;
+        // The whole cache, so attention shapes do not depend on the position;
+        // the causal mask hides the keys not written yet.
+        Ok([keys.clone(), values.clone()])
     }
 
     pub fn num_layers(&self) -> usize { self.layers.len() }

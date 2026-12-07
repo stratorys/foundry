@@ -7,6 +7,7 @@ use crate::backends::metal::args::{
     IndexSelectArgs,
     MatmulArgs,
     ReduceArgs,
+    SliceScatterArgs,
     StridedArgs,
 };
 use crate::backends::metal::error::{
@@ -31,6 +32,7 @@ pub enum KernelArgs<'args> {
     Reduce(&'args ReduceArgs),
     Matmul(&'args MatmulArgs),
     IndexSelect(&'args IndexSelectArgs),
+    SliceScatter(&'args SliceScatterArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +81,9 @@ impl KernelArgs<'_> {
             Self::Reduce(args) => (NonNull::from(*args).cast(), size_of::<ReduceArgs>()),
             Self::Matmul(args) => (NonNull::from(*args).cast(), size_of::<MatmulArgs>()),
             Self::IndexSelect(args) => (NonNull::from(*args).cast(), size_of::<IndexSelectArgs>()),
+            Self::SliceScatter(args) => {
+                (NonNull::from(*args).cast(), size_of::<SliceScatterArgs>())
+            }
         }
     }
 }

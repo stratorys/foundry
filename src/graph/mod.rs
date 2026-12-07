@@ -5,6 +5,7 @@ mod ir;
 mod trace;
 
 pub use self::causal_lm::{
+    CapturedCache,
     CapturedLm,
     CapturedLmError,
 };
@@ -16,6 +17,8 @@ pub use self::ir::{
     Node,
     NodeId,
     NodeInput,
+    Parameter,
+    ParameterId,
     Value,
 };
 pub use self::trace::{

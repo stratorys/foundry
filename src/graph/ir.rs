@@ -14,6 +14,11 @@ pub struct ConstantId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InputId(pub usize);
 
+/// A buffer bound at each execution: the caller passes a new tensor of the
+/// same layout and dtype every time the graph runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ParameterId(pub usize);
+
 /// The index of a node in `Graph::nodes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
@@ -22,7 +27,16 @@ pub struct NodeId(pub usize);
 pub enum Value {
     Constant(ConstantId),
     Input(InputId),
+    Parameter(ParameterId),
     Node(NodeId),
+}
+
+/// The layout and dtype a parameter is captured with; a bound tensor must
+/// match them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parameter {
+    pub layout: Layout,
+    pub dtype: DType,
 }
 
 /// One operand of a node: a value read through a layout, so views are part of
@@ -49,6 +63,7 @@ pub struct Node {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Graph {
     pub inputs: Vec<Vec<u8>>,
+    pub parameters: Vec<Parameter>,
     pub nodes: Vec<Node>,
     pub outputs: Vec<NodeInput>,
 }

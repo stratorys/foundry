@@ -463,7 +463,10 @@ mod tests {
         token_ids,
     };
     use crate::generate::rng::SplitMix64;
-    use crate::models::CausalLm;
+    use crate::models::{
+        CausalLm,
+        StepInputs,
+    };
     use crate::nn::primitive::{
         Op,
         ReduceOp,
@@ -798,19 +801,30 @@ mod tests {
         ) -> Result<Self::Cache, Self::Error> {
             Tensor::zeros(device, DType::F32, Shape::try_from([batch.get(), 1])?)
         }
+        // Two one-element tensors: their allocations are part of each step.
+        fn step_inputs(
+            &self,
+            device: &mut RecordingDevice,
+            past: usize,
+            seq_len: usize,
+        ) -> Result<StepInputs<RecordingDevice>, Self::Error> {
+            device.forwards.push((past, seq_len));
+            let shape = Shape::try_from([1])?;
+            Ok(StepInputs {
+                position_ids: Tensor::from_bytes(device, &[0; 4], DType::U32, shape)?,
+                attention_mask: Tensor::from_bytes(device, &[0; 4], DType::F32, shape)?,
+            })
+        }
         fn forward(
             &self,
             device: &mut RecordingDevice,
             ids: &Tensor<RecordingDevice>,
+            _step: &StepInputs<RecordingDevice>,
             _cache: &mut Self::Cache,
-            past: usize,
             _keep: usize,
         ) -> Result<Tensor<RecordingDevice>, Self::Error> {
             device.events.push("forward");
             device.count_dispatch("forward", 1.0);
-            device
-                .forwards
-                .push((past, ids.shape().dims().get(1).copied().unwrap_or(0)));
             let batch = ids.shape().dims().first().copied().unwrap_or(0);
             let bytes = [0_f32, 1.0].map(f32::to_le_bytes).concat().repeat(batch);
             Tensor::from_bytes(device, &bytes, DType::F32, Shape::try_from([batch, 1, 2])?)
@@ -1158,9 +1172,9 @@ mod tests {
                                     )]
                                     .into()
                                 },
-                                allocation_count: if includes_selection { 3 } else { 2 },
+                                allocation_count: if includes_selection { 5 } else { 4 },
                                 allocated_bytes: input_bytes
-                                    .saturating_add(if includes_selection { 12 } else { 8 }),
+                                    .saturating_add(if includes_selection { 20 } else { 16 }),
                                 device_busy_ns: Some(if includes_selection { 3.0 } else { 1.0 }),
                             })
                         };

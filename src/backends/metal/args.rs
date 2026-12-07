@@ -43,6 +43,14 @@ pub struct StridedArgs {
 }
 
 #[repr(C)]
+pub struct SliceScatterArgs {
+    window: StridedArgs,
+    dim_stride: u32,
+    last_position: u32,
+    position_offset: u32,
+}
+
+#[repr(C)]
 pub struct ReduceArgs {
     rows: StridedArgs,
     dim_size: u32,
@@ -128,6 +136,38 @@ impl StridedArgs {
         Ok(Self {
             offset: index_u32(offset)?,
             ..Self::with_shape(target, shape)?
+        })
+    }
+}
+
+impl SliceScatterArgs {
+    // The window starts at position zero of `dim`; the kernel adds the
+    // position read on the device times the stride of `dim`.
+    pub fn new(
+        target: &Layout,
+        src: &Shape,
+        dim: usize,
+        position: &Layout,
+    ) -> Result<Self, MetalError> {
+        let op = Op::SliceScatter {
+            dim,
+        };
+        let dim_stride = *target
+            .strides()
+            .get(dim)
+            .ok_or_else(|| invalid_operation(op))?;
+        let last_position = target
+            .shape()
+            .dims()
+            .get(dim)
+            .zip(src.dims().get(dim))
+            .and_then(|(target_size, src_size)| target_size.checked_sub(*src_size))
+            .ok_or_else(|| invalid_operation(op))?;
+        Ok(Self {
+            window: StridedArgs::window(target, src, target.storage_offset())?,
+            dim_stride: index_u32(dim_stride)?,
+            last_position: index_u32(last_position)?,
+            position_offset: index_u32(position.storage_offset())?,
         })
     }
 }

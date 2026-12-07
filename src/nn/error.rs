@@ -54,6 +54,9 @@ pub enum TensorError {
     #[error("Slice scatter does not fit the target.")]
     SliceScatterOutOfBounds,
 
+    #[error("Slice scatter position is not one u32.")]
+    SliceScatterPosition,
+
     #[error("Reduction over an empty dimension has no result.")]
     EmptyReduction,
 

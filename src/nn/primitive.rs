@@ -63,8 +63,10 @@ pub enum Op {
     IndexSelect { dim: usize },
     /// Two inputs joined along `dim`.
     Cat { dim: usize },
-    /// A target and a source written into it from `start` along `dim`.
-    SliceScatter { dim: usize, start: usize },
+    /// A target, a source and a `u32` position of shape `[1]`: the source is
+    /// written into the target from that position along `dim`. A position
+    /// past the last fitting one writes nothing.
+    SliceScatter { dim: usize },
 }
 
 pub trait Device {
@@ -187,12 +189,16 @@ pub fn output(
         (
             Op::SliceScatter {
                 dim,
-                start,
             },
-            &[(target_dtype, target), (src_dtype, src)],
+            &[
+                (target_dtype, target),
+                (src_dtype, src),
+                (position_dtype, position),
+            ],
         ) => {
             let dtype = require_same_float(target_dtype, src_dtype)?;
-            check_slice_scatter(dim, start, &target, &src)?;
+            check_slice_scatter(dim, &target, &src)?;
+            check_scatter_position(position_dtype, &position)?;
             Ok((target, dtype))
         }
         _ => {
@@ -311,26 +317,37 @@ fn cat_output(
     lhs.with_dim(dim, size_output)
 }
 
+// The position is read on the device, so only the source size is checked
+// here; the caller checks the position against the target on the host.
 fn check_slice_scatter(
     dim: usize,
-    start: usize,
     target: &Shape,
     src: &Shape,
 ) -> Result<(), TensorError> {
-    let target_size = target.size(dim)?;
-    let src_size = src.size(dim)?;
-    let fits = start
-        .checked_add(src_size)
-        .is_some_and(|end| end <= target_size);
+    let fits = src.size(dim)? <= target.size(dim)?;
     if !fits || !dims_equal_except(target, src, dim) {
         error!(
             message = "Slice scatter does not fit the target.",
             dim,
-            start,
             target = ?target.dims(),
             src = ?src.dims(),
         );
         return Err(TensorError::SliceScatterOutOfBounds);
+    }
+    Ok(())
+}
+
+fn check_scatter_position(
+    dtype: DType,
+    position: &Shape,
+) -> Result<(), TensorError> {
+    if dtype != DType::U32 || position.dims() != [1] {
+        error!(
+            message = "Slice scatter position is not one u32.",
+            ?dtype,
+            dims = ?position.dims(),
+        );
+        return Err(TensorError::SliceScatterPosition);
     }
     Ok(())
 }
@@ -1038,14 +1055,14 @@ mod tests {
             output(
                 Op::SliceScatter {
                     dim: 1,
-                    start: 3,
                 },
                 &[
                     (DType::BF16, target),
                     (
                         DType::BF16,
                         Shape::try_from([1, 2, 4]).expect("valid shape")
-                    )
+                    ),
+                    (DType::U32, Shape::try_from([1]).expect("valid shape")),
                 ]
             ),
             Ok((
@@ -1057,58 +1074,85 @@ mod tests {
     }
 
     #[test]
-    fn slice_scatter_rejects_out_of_bounds_and_mismatches() {
+    fn slice_scatter_rejects_sources_that_do_not_fit() {
         [
-            (Shape::try_from([1, 3]).expect("valid shape"), 0, usize::MAX),
-            (Shape::try_from([2, 3]).expect("valid shape"), 0, 1),
-            (Shape::try_from([1, 2]).expect("valid shape"), 0, 0),
-            (Shape::try_from([1, 3, 1]).expect("valid shape"), 0, 0),
+            (Shape::try_from([1, 4]).expect("valid shape"), 1),
+            (Shape::try_from([3, 3]).expect("valid shape"), 0),
+            (Shape::try_from([1, 2]).expect("valid shape"), 0),
+            (Shape::try_from([1, 3, 1]).expect("valid shape"), 0),
         ]
         .into_iter()
-        .for_each(|(src, dim, start)| {
+        .for_each(|(src, dim)| {
             assert_eq!(
                 output(
                     Op::SliceScatter {
                         dim,
-                        start,
                     },
                     &[
                         (DType::F32, Shape::try_from([2, 3]).expect("valid shape")),
-                        (DType::F32, src)
+                        (DType::F32, src),
+                        (DType::U32, Shape::try_from([1]).expect("valid shape")),
                     ]
                 ),
                 Err(TensorError::SliceScatterOutOfBounds),
-                "src {:?} at start {start}",
+                "src {:?} along dim {dim}",
                 src.dims()
             );
         });
     }
 
     #[test]
-    fn slice_scatter_rejects_dtype_and_dim() {
+    fn slice_scatter_rejects_a_position_other_than_one_u32() {
         let target = Shape::try_from([2, 3]).expect("valid shape");
+        let src = Shape::try_from([1, 3]).expect("valid shape");
+        assert_eq!(
+            [
+                (DType::F32, Shape::try_from([1]).expect("valid shape")),
+                (DType::U32, Shape::try_from([2]).expect("valid shape")),
+                (DType::U32, Shape::try_from([1, 1]).expect("valid shape")),
+            ]
+            .map(|position| output(
+                Op::SliceScatter {
+                    dim: 0,
+                },
+                &[(DType::F32, target), (DType::F32, src), position]
+            )),
+            [Err(TensorError::SliceScatterPosition); 3],
+            "an f32 position, two positions, then a 2D position"
+        );
+    }
+
+    #[test]
+    fn slice_scatter_rejects_dtype_dim_and_missing_position() {
+        let target = Shape::try_from([2, 3]).expect("valid shape");
+        let position = (DType::U32, Shape::try_from([1]).expect("valid shape"));
         assert_eq!(
             [
                 output(
                     Op::SliceScatter {
                         dim: 0,
-                        start: 0,
                     },
-                    &[(DType::F32, target), (DType::BF16, target)]
+                    &[(DType::F32, target), (DType::BF16, target), position]
                 ),
                 output(
                     Op::SliceScatter {
                         dim: 2,
-                        start: 0,
+                    },
+                    &[(DType::F32, target), (DType::F32, target), position]
+                ),
+                output(
+                    Op::SliceScatter {
+                        dim: 0,
                     },
                     &[(DType::F32, target), (DType::F32, target)]
                 ),
             ],
             [
                 Err(TensorError::DTypeMismatch),
-                Err(TensorError::DimOutOfRange)
+                Err(TensorError::DimOutOfRange),
+                Err(TensorError::OperandCount),
             ],
-            "unequal dtypes, then dim 2 out of range"
+            "unequal dtypes, dim 2 out of range, then no position"
         );
     }
 }

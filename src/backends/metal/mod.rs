@@ -36,6 +36,7 @@ use self::args::{
     MatmulGeometry,
     MatrixLayout,
     ReduceArgs,
+    SliceScatterArgs,
     StridedArgs,
     is_gemm_ready,
     is_gemv_ready,
@@ -754,23 +755,33 @@ impl Device for MetalDevice {
         let (
             Op::SliceScatter {
                 dim,
-                start,
             },
-            [src],
+            [src, position],
         ) = (op, inputs)
         else {
             return Err(invalid_operation(op));
         };
         self.owns(target.storage())?;
-        let layout = target.layout();
         let src = self.view(src)?;
-        let offset = slice_offset(layout, dim, Some(start)).ok_or_else(|| invalid_operation(op))?;
-        let window = StridedArgs::window(layout, src.layout.shape(), offset)?;
-        self.scatter_window(
-            Kernel::float("slice_scatter", target.dtype())?,
-            &src,
-            &window,
-            target.storage_mut(),
+        let position = self.view(position)?;
+        let input_args = StridedArgs::new(src.layout)?;
+        let args =
+            SliceScatterArgs::new(target.layout(), src.layout.shape(), dim, position.layout)?;
+        let kernel = Kernel::float("slice_scatter_at", target.dtype())?;
+        let output: &MetalStorage = target.storage_mut();
+        // The target is borrowed mutably, so no other reference to it is live
+        // during encoding; `Tensor::slice_scatter` checked it to be contiguous
+        // and owned by no other tensor. The kernel writes only when the source
+        // fits from the position read on the device, so every written index
+        // stays inside the target and is written by one thread only.
+        self.dispatch(
+            kernel,
+            &[src.storage, position.storage, output],
+            &[
+                KernelArgs::Strided(&input_args),
+                KernelArgs::SliceScatter(&args),
+            ],
+            Grid::Threads(src.layout.shape().numel()),
         )
     }
 }
@@ -3465,8 +3476,21 @@ mod tests {
         );
     }
 
+    fn scatter_position(
+        device: &mut MetalDevice,
+        position: u32,
+    ) -> Tensor<MetalDevice> {
+        Tensor::from_bytes(
+            device,
+            &position.to_le_bytes(),
+            DType::U32,
+            Shape::try_from([1]).expect("the shape is valid"),
+        )
+        .expect("from_bytes succeeds")
+    }
+
     #[test]
-    fn slice_scatter_writes_one_position_and_keeps_the_others_for_each_float_dtype() {
+    fn slice_scatter_writes_at_the_position_tensor_and_keeps_the_others_for_each_float_dtype() {
         struct DtypeToleranceCase {
             dtype: DType,
             tolerance: f32,
@@ -3475,25 +3499,28 @@ mod tests {
         let heads = 2_usize;
         let positions = 4_usize;
         let head_dim = 3_usize;
-        let position = 2_usize;
         let update_values: Vec<f32> = (0_u16..6).map(|index| f32::from(index + 1)).collect();
-        let expected: Vec<f32> = (0..heads)
-            .flat_map(|head| {
-                let update_values = &update_values;
-                (0..positions).flat_map(move |slot| {
-                    (0..head_dim).map(move |dim| {
-                        if slot == position {
-                            update_values
-                                .get(head * head_dim + dim)
-                                .copied()
-                                .expect("the update holds every head and dim")
-                        } else {
-                            0.0
-                        }
+        // Position 4 is past the last position where one row fits: nothing
+        // is written.
+        let expected = |position: usize| -> Vec<f32> {
+            (0..heads)
+                .flat_map(|head| {
+                    let update_values = &update_values;
+                    (0..positions).flat_map(move |slot| {
+                        (0..head_dim).map(move |dim| {
+                            if slot == position {
+                                update_values
+                                    .get(head * head_dim + dim)
+                                    .copied()
+                                    .expect("the update holds every head and dim")
+                            } else {
+                                0.0
+                            }
+                        })
                     })
                 })
-            })
-            .collect();
+                .collect()
+        };
         [
             DtypeToleranceCase {
                 dtype: DType::F32,
@@ -3510,49 +3537,53 @@ mod tests {
                  dtype,
                  tolerance,
              }| {
-                let mut cache = Tensor::zeros(
-                    &mut device,
-                    dtype,
-                    Shape::try_from([heads, positions, head_dim]).expect("the shape is valid"),
-                )
-                .expect("the zeros succeed");
-                let update = Tensor::from_bytes(
-                    &mut device,
-                    &update_values
+                [0_u32, 2, 3, 4].into_iter().for_each(|position| {
+                    let mut cache = Tensor::zeros(
+                        &mut device,
+                        dtype,
+                        Shape::try_from([heads, positions, head_dim]).expect("the shape is valid"),
+                    )
+                    .expect("the zeros succeed");
+                    let update = Tensor::from_bytes(
+                        &mut device,
+                        &update_values
+                            .iter()
+                            .flat_map(|value| value.to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                        DType::F32,
+                        Shape::try_from([heads, 1, head_dim]).expect("the shape is valid"),
+                    )
+                    .expect("from_bytes succeeds")
+                    .to_dtype(&mut device, dtype)
+                    .expect("to_dtype succeeds");
+                    let at = scatter_position(&mut device, position);
+                    cache
+                        .slice_scatter(&mut device, &update, 1, &at)
+                        .expect("the slice scatter succeeds");
+                    let actual: Vec<f32> = cache
+                        .to_dtype(&mut device, DType::F32)
+                        .expect("to_dtype succeeds")
+                        .to_bytes(&mut device)
+                        .expect("to_bytes succeeds")
+                        .as_chunks::<4>()
+                        .0
                         .iter()
-                        .flat_map(|value| value.to_le_bytes())
-                        .collect::<Vec<u8>>(),
-                    DType::F32,
-                    Shape::try_from([heads, 1, head_dim]).expect("the shape is valid"),
-                )
-                .expect("from_bytes succeeds")
-                .to_dtype(&mut device, dtype)
-                .expect("to_dtype succeeds");
-                cache
-                    .slice_scatter(&mut device, &update, 1, position)
-                    .expect("the slice scatter succeeds");
-                let actual: Vec<f32> = cache
-                    .to_dtype(&mut device, DType::F32)
-                    .expect("to_dtype succeeds")
-                    .to_bytes(&mut device)
-                    .expect("to_bytes succeeds")
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&chunk| f32::from_le_bytes(chunk))
-                    .collect();
-                assert_eq!(actual.len(), expected.len(), "slice scatter: element count");
-                actual
-                    .iter()
-                    .zip(&expected)
-                    .for_each(|(&actual, &expected)| {
-                        assert!(
-                            (actual - expected).abs()
-                                <= tolerance * expected.abs().max(f32::MIN_POSITIVE),
-                            "[2, 1, 3] into [2, 4, 3] at 2 for {dtype:?}: {actual} is not within \
-                             {tolerance} of {expected}"
-                        );
-                    });
+                        .map(|&chunk| f32::from_le_bytes(chunk))
+                        .collect();
+                    let expected = expected(usize::try_from(position).expect("small position"));
+                    assert_eq!(actual.len(), expected.len(), "slice scatter: element count");
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .for_each(|(&actual, &expected)| {
+                            assert!(
+                                (actual - expected).abs()
+                                    <= tolerance * expected.abs().max(f32::MIN_POSITIVE),
+                                "[2, 1, 3] into [2, 4, 3] at {position} for {dtype:?}: {actual} \
+                                 is not within {tolerance} of {expected}"
+                            );
+                        });
+                });
             },
         );
     }
@@ -3578,8 +3609,9 @@ mod tests {
         .expect("from_bytes succeeds")
         .permute(&[1, 0])
         .expect("the permutation is valid");
+        let at = scatter_position(&mut device, 1);
         target
-            .slice_scatter(&mut device, &update, 1, 1)
+            .slice_scatter(&mut device, &update, 1, &at)
             .expect("the slice scatter succeeds");
         let actual: Vec<f32> = target
             .to_bytes(&mut device)
@@ -3617,8 +3649,9 @@ mod tests {
             Shape::try_from([3, 1]).expect("the shape is valid"),
         )
         .expect("from_bytes succeeds");
+        let at = scatter_position(&mut device, 0);
         assert_eq!(
-            target.slice_scatter(&mut device, &update, 1, 0),
+            target.slice_scatter(&mut device, &update, 1, &at),
             Err(TensorError::SliceScatterNonContiguous),
             "a broadcast target would be written by several threads"
         );
@@ -3659,8 +3692,9 @@ mod tests {
             },
         );
         let view = target.narrow(0, 0, 1).expect("the narrow is valid");
+        let at = scatter_position(&mut device, 3);
         assert_eq!(
-            target.slice_scatter(&mut device, &update, 1, 3),
+            target.slice_scatter(&mut device, &update, 1, &at),
             Err(TensorError::SharedStorage),
             "a live view would observe the write"
         );
@@ -3700,8 +3734,9 @@ mod tests {
             Shape::try_from([2, 1]).expect("the shape is valid"),
         )
         .expect("the zeros succeed");
+        let at = scatter_position(&mut consumer, 0);
         assert_eq!(
-            target.slice_scatter(&mut consumer, &update, 1, 0),
+            target.slice_scatter(&mut consumer, &update, 1, &at),
             Err(TensorError::Device),
             "a target from another device cannot be written"
         );

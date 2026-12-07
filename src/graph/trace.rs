@@ -13,6 +13,8 @@ use crate::graph::ir::{
     Node,
     NodeId,
     NodeInput,
+    Parameter,
+    ParameterId,
     Value,
 };
 use crate::nn::primitive::Op;
@@ -59,6 +61,8 @@ pub struct TraceDevice<D: Device> {
     free_constants: Vec<ConstantId>,
     generation: u64,
     graph: Option<Graph>,
+    // The constants the open capture records as parameters, by parameter id.
+    parameters: Vec<ConstantId>,
 }
 
 impl<D: Device> TraceDevice<D> {
@@ -69,6 +73,7 @@ impl<D: Device> TraceDevice<D> {
             free_constants: Vec::new(),
             generation: 0,
             graph: None,
+            parameters: Vec::new(),
         }
     }
 
@@ -88,14 +93,33 @@ impl<D: Device> TraceDevice<D> {
     pub fn is_capturing(&self) -> bool { self.graph.is_some() }
 
     /// Opens a capture, after freeing the constants no tensor holds anymore.
-    pub fn begin_capture(&mut self) -> Result<(), TraceError> {
+    /// The buffers of `parameters`, created outside the capture, become graph
+    /// parameters: each execution binds new tensors in their place.
+    pub fn begin_capture(
+        &mut self,
+        parameters: &[&Tensor<Self>],
+    ) -> Result<(), TraceError> {
         if self.graph.is_some() {
             error!(message = "A capture is already running.");
             return Err(TraceError::AlreadyCapturing);
         }
+        let ids = parameters
+            .iter()
+            .map(|tensor| constant_of(tensor.operand().storage(), self.generation))
+            .collect::<Result<Vec<ConstantId>, TraceError>>()?;
         self.free_unused_constants();
         self.generation = self.generation.saturating_add(1);
-        self.graph = Some(Graph::default());
+        self.parameters = ids;
+        self.graph = Some(Graph {
+            parameters: parameters
+                .iter()
+                .map(|tensor| Parameter {
+                    layout: *tensor.layout(),
+                    dtype: tensor.dtype(),
+                })
+                .collect(),
+            ..Graph::default()
+        });
         Ok(())
     }
 
@@ -107,10 +131,11 @@ impl<D: Device> TraceDevice<D> {
     ) -> Result<Graph, TraceError> {
         let outputs = outputs
             .iter()
-            .map(|tensor| node_input(&tensor.operand(), self.generation))
+            .map(|tensor| node_input(&tensor.operand(), self.generation, &self.parameters))
             .collect::<Result<Vec<NodeInput>, TraceError>>()?;
         let mut graph = self.graph.take().ok_or_else(not_capturing)?;
         graph.outputs = outputs;
+        self.parameters.clear();
         self.generation = self.generation.saturating_add(1);
         Ok(graph)
     }
@@ -118,6 +143,7 @@ impl<D: Device> TraceDevice<D> {
     /// Drops the open capture after a failure; its values become stale.
     pub fn abort_capture(&mut self) {
         if self.graph.take().is_some() {
+            self.parameters.clear();
             self.generation = self.generation.saturating_add(1);
         }
     }
@@ -164,6 +190,13 @@ impl<D: Device> TraceDevice<D> {
 
     /// A traced storage for an existing constant, while a tensor still holds
     /// it.
+    pub(super) fn constant_of_tensor(
+        &self,
+        tensor: &Tensor<Self>,
+    ) -> Result<ConstantId, TraceError> {
+        constant_of(tensor.operand().storage(), self.generation)
+    }
+
     pub(super) fn constant_storage(
         &self,
         id: ConstantId,
@@ -179,7 +212,7 @@ impl<D: Device> TraceDevice<D> {
         })
     }
 
-    fn free_unused_constants(&mut self) {
+    pub(super) fn free_unused_constants(&mut self) {
         let free = self
             .constants
             .iter_mut()
@@ -315,7 +348,7 @@ impl<D: Device> Device for TraceDevice<D> {
             op,
             inputs: inputs
                 .iter()
-                .map(|input| node_input(input, self.generation))
+                .map(|input| node_input(input, self.generation, &self.parameters))
                 .collect::<Result<Vec<NodeInput>, TraceError>>()?,
             shape: *output,
             dtype,
@@ -360,7 +393,7 @@ impl<D: Device> Device for TraceDevice<D> {
             return result;
         }
         let target_input = NodeInput {
-            value: resolve(&target_storage, generation)?,
+            value: bind(resolve(&target_storage, generation)?, &self.parameters),
             layout: *target.layout(),
             dtype: target.dtype(),
         };
@@ -368,7 +401,11 @@ impl<D: Device> Device for TraceDevice<D> {
             op,
             inputs: [Ok(target_input)]
                 .into_iter()
-                .chain(inputs.iter().map(|input| node_input(input, generation)))
+                .chain(
+                    inputs
+                        .iter()
+                        .map(|input| node_input(input, generation, &self.parameters)),
+                )
                 .collect::<Result<Vec<NodeInput>, TraceError>>()?,
             shape: *target.layout().shape(),
             dtype: target.dtype(),
@@ -409,7 +446,7 @@ fn constant_of(
 ) -> Result<ConstantId, TraceError> {
     match resolve(storage, generation)? {
         Value::Constant(id) => Ok(id),
-        value @ (Value::Input(_) | Value::Node(_)) => {
+        value @ (Value::Input(_) | Value::Parameter(_) | Value::Node(_)) => {
             error!(
                 message = "A captured value was used outside its capture.",
                 ?value
@@ -419,12 +456,28 @@ fn constant_of(
     }
 }
 
+// During a capture, a constant recorded as a parameter is read as that
+// parameter.
+fn bind(
+    value: Value,
+    parameters: &[ConstantId],
+) -> Value {
+    match value {
+        Value::Constant(id) => parameters
+            .iter()
+            .position(|parameter| *parameter == id)
+            .map_or(value, |index| Value::Parameter(ParameterId(index))),
+        Value::Input(_) | Value::Parameter(_) | Value::Node(_) => value,
+    }
+}
+
 fn node_input(
     operand: &Operand<&TraceStorage>,
     generation: u64,
+    parameters: &[ConstantId],
 ) -> Result<NodeInput, TraceError> {
     Ok(NodeInput {
-        value: resolve(operand.storage(), generation)?,
+        value: bind(resolve(operand.storage(), generation)?, parameters),
         layout: *operand.layout(),
         dtype: operand.dtype(),
     })
@@ -451,6 +504,7 @@ mod tests {
         ConstantId,
         InputId,
         NodeId,
+        ParameterId,
         TraceDevice,
         TraceError,
         Value,
@@ -558,7 +612,7 @@ mod tests {
         let mut device = TraceDevice::new(RecordingDevice::default());
         let weight = bf16_tensor(&mut device, &[4]);
         let norm = RmsNorm::new(&mut device, weight, 1e-5).expect("the norm is built");
-        device.begin_capture().expect("the capture starts");
+        device.begin_capture(&[]).expect("the capture starts");
         let x = bf16_tensor(&mut device, &[2, 4]);
         let y = norm
             .forward(&mut device, &x)
@@ -641,7 +695,16 @@ mod tests {
         let mut device = TraceDevice::new(RecordingDevice::default());
         let shape = Shape::try_from([1, 4]).expect("valid shape");
         let mut cache = Tensor::zeros(&mut device, DType::F32, shape).expect("the cache exists");
-        device.begin_capture().expect("the capture starts");
+        let position = Tensor::from_bytes(
+            &mut device,
+            &2_u32.to_le_bytes(),
+            DType::U32,
+            Shape::try_from([1]).expect("valid shape"),
+        )
+        .expect("the position exists");
+        device
+            .begin_capture(&[&position])
+            .expect("the capture starts");
         let update = Tensor::from_bytes(
             &mut device,
             &[0; 4],
@@ -650,11 +713,11 @@ mod tests {
         )
         .expect("the update is an input");
         cache
-            .slice_scatter(&mut device, &update, 1, 2)
+            .slice_scatter(&mut device, &update, 1, &position)
             .expect("the write is captured");
         let read = cache.neg(&mut device).expect("the read is captured");
         let first = device.end_capture(&[&read]).expect("the capture ends");
-        device.begin_capture().expect("a second capture starts");
+        device.begin_capture(&[]).expect("a second capture starts");
         let read_again = cache.neg(&mut device).expect("the read is captured");
         let second = device
             .end_capture(&[&read_again])
@@ -671,11 +734,16 @@ mod tests {
             vec![
                 (
                     true,
-                    vec![Value::Constant(ConstantId(0)), Value::Input(InputId(0))]
+                    vec![
+                        Value::Constant(ConstantId(0)),
+                        Value::Input(InputId(0)),
+                        Value::Parameter(ParameterId(0))
+                    ]
                 ),
                 (false, vec![Value::Node(NodeId(0))]),
             ],
-            "the write targets the cache constant, and the read sees the written version"
+            "the write targets the cache constant at the position parameter, and the read sees \
+             the written version"
         );
         assert_eq!(
             second
@@ -691,7 +759,7 @@ mod tests {
     #[test]
     fn host_reads_and_stale_values_are_rejected_during_a_capture() {
         let mut device = TraceDevice::new(RecordingDevice::default());
-        device.begin_capture().expect("the capture starts");
+        device.begin_capture(&[]).expect("the capture starts");
         let x = bf16_tensor(&mut device, &[2]);
         assert_eq!(
             x.to_bytes(&mut device),
@@ -700,14 +768,14 @@ mod tests {
         );
         let y = x.neg(&mut device).expect("the node is captured");
         device.end_capture(&[&y]).expect("the capture ends");
-        device.begin_capture().expect("a second capture starts");
+        device.begin_capture(&[]).expect("a second capture starts");
         assert_eq!(
             y.neg(&mut device).err(),
             Some(TensorError::Device),
             "a node of the first capture is stale in the second"
         );
         assert_eq!(
-            device.begin_capture(),
+            device.begin_capture(&[]),
             Err(TraceError::AlreadyCapturing),
             "captures do not nest"
         );

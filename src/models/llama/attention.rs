@@ -76,7 +76,7 @@ impl<D: Device> LlamaAttention<D> {
         [cos, sin]: [&Tensor<D>; 2],
         attention_mask: &Tensor<D>,
         past_key_values: &mut StaticCache<D>,
-        past_seen_tokens: usize,
+        cache_position: &Tensor<D>,
     ) -> Result<Tensor<D>, TensorError> {
         let &[batch_size, seq_len, _] = hidden_states.shape().dims() else {
             error!(
@@ -108,7 +108,7 @@ impl<D: Device> LlamaAttention<D> {
             &key_states.permute(&HEAD_MAJOR)?,
             &value_states,
             self.layer_idx,
-            past_seen_tokens,
+            cache_position,
         )?;
         let attn_output = scaled_dot_product_attention(
             device,

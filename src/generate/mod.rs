@@ -204,12 +204,19 @@ impl<'run, D: Device, M: CausalLm<D>> Decoder<'run, D, M> {
             .collect::<Vec<u8>>();
         let input_ids =
             self.tensor_from_bytes(&token_bytes, DType::U32, &[self.batch_size.get(), seq_len])?;
+        let step = self
+            .model
+            .step_inputs(self.device, past_seen_tokens, seq_len)
+            .map_err(|error| {
+                error!(message = "Building the step inputs failed.", past_seen_tokens, seq_len, %error);
+                GenerateError::Forward
+            })?;
         self.model
             .forward(
                 self.device,
                 &input_ids,
+                &step,
                 &mut self.cache,
-                past_seen_tokens,
                 LOGITS_TO_KEEP,
             )
             .map_err(|error| {

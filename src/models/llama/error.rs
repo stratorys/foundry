@@ -58,6 +58,9 @@ pub enum LlamaError {
     #[error("Layer cache count does not match the layer count.")]
     CacheLayerCount,
 
+    #[error("Step inputs were built for another token count.")]
+    StepMismatch,
+
     #[error("Input IDs are not [batch, seq_len].")]
     InputIdsShape,
 

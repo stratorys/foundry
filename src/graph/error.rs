@@ -20,4 +20,7 @@ pub enum TraceError {
 
     #[error("A graph value is missing during execution.")]
     MissingValue,
+
+    #[error("A bound tensor does not match the captured parameter.")]
+    ParameterMismatch,
 }

@@ -26,18 +26,23 @@ pub fn create_causal_mask<D: Device>(
     device: &mut D,
     past_seen_tokens: usize,
     seq_len: usize,
+    max_cache_len: usize,
 ) -> Result<Tensor<D>, TensorError> {
-    let (shape, bytes) = causal_mask(past_seen_tokens, seq_len)?;
+    let (shape, bytes) = causal_mask(past_seen_tokens, seq_len, max_cache_len)?;
     Tensor::from_bytes(device, &bytes, DType::F32, shape)
 }
 
 fn causal_mask(
     past_seen_tokens: usize,
     seq_len: usize,
+    max_cache_len: usize,
 ) -> Result<(Shape, Vec<u8>), TensorError> {
     let kv_length = kv_length(past_seen_tokens, seq_len)?;
-    let shape = Shape::try_from([seq_len, kv_length])?;
-    Ok((shape, causal_mask_bytes(past_seen_tokens, kv_length)))
+    let shape = Shape::try_from([seq_len, max_cache_len])?;
+    Ok((
+        shape,
+        causal_mask_bytes(past_seen_tokens, kv_length, max_cache_len),
+    ))
 }
 
 fn kv_length(
@@ -73,13 +78,16 @@ fn position_id_bytes(
         })
 }
 
+// One row per query over the whole cache: keys after the query, including
+// the positions not written yet, are hidden.
 fn causal_mask_bytes(
     past_seen_tokens: usize,
     kv_length: usize,
+    max_cache_len: usize,
 ) -> Vec<u8> {
     (past_seen_tokens..kv_length)
         .flat_map(|query_position| {
-            (0..kv_length).map(move |key_position| {
+            (0..max_cache_len).map(move |key_position| {
                 if key_position <= query_position {
                     0.0_f32
                 } else {
@@ -106,35 +114,39 @@ mod tests {
         let zero = 0.0_f32;
         let hidden = f32::NEG_INFINITY;
         assert_eq!(
-            causal_mask_bytes(0, 3),
-            [zero, hidden, hidden, zero, zero, hidden, zero, zero, zero]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect::<Vec<u8>>(),
-            "three queries over three keys, lower triangle visible"
+            causal_mask_bytes(0, 3, 4),
+            [
+                zero, hidden, hidden, hidden, zero, zero, hidden, hidden, zero, zero, zero, hidden
+            ]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<u8>>(),
+            "three queries over a cache of four keys, lower triangle visible, last key unwritten"
         );
     }
 
     #[test]
-    fn causal_mask_bytes_of_a_decode_step_show_every_key() {
+    fn causal_mask_bytes_of_a_decode_step_hide_the_unwritten_cache() {
+        let zero = 0.0_f32;
+        let hidden = f32::NEG_INFINITY;
         assert_eq!(
-            causal_mask_bytes(4, 5),
-            [0.0_f32; 5]
+            causal_mask_bytes(4, 5, 7),
+            [zero, zero, zero, zero, zero, hidden, hidden]
                 .into_iter()
                 .flat_map(f32::to_le_bytes)
                 .collect::<Vec<u8>>(),
-            "one query at position 4 sees keys 0 to 4"
+            "one query at position 4 sees keys 0 to 4 of a cache of seven"
         );
     }
 
     #[test]
     fn causal_mask_checks_the_shape_before_building_the_bytes() {
-        let dims_and_bytes = |past_seen_tokens, seq_len| {
-            causal_mask(past_seen_tokens, seq_len)
+        let dims_and_bytes = |past_seen_tokens, seq_len, max_cache_len| {
+            causal_mask(past_seen_tokens, seq_len, max_cache_len)
                 .map(|(shape, bytes)| (shape.dims().to_vec(), bytes))
         };
         assert_eq!(
-            [dims_and_bytes(4, 1), dims_and_bytes(0, 100_000)],
+            [dims_and_bytes(4, 1, 5), dims_and_bytes(0, 100_000, 100_000)],
             [
                 Ok((
                     vec![1, 5],
@@ -145,8 +157,8 @@ mod tests {
                 )),
                 Err(TensorError::NumelOverflow),
             ],
-            "one decode step over five keys, then a 100 000 token prefill that would build about \
-             40 GB of mask bytes"
+            "one decode step over a full cache of five keys, then a 100 000 token prefill that \
+             would build about 40 GB of mask bytes"
         );
     }
 

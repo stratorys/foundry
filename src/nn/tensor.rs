@@ -299,15 +299,18 @@ impl<D: Device> Tensor<D> {
         device: &mut D,
         src: &Self,
         dim: usize,
-        start: usize,
+        position: &Self,
     ) -> Result<(), TensorError> {
         let op = Op::SliceScatter {
             dim,
-            start,
         };
         output(
             op,
-            &[(self.dtype, *self.shape()), (src.dtype, *src.shape())],
+            &[
+                (self.dtype, *self.shape()),
+                (src.dtype, *src.shape()),
+                (position.dtype, *position.shape()),
+            ],
         )?;
         if !self.layout.is_contiguous() {
             error!(
@@ -324,7 +327,7 @@ impl<D: Device> Tensor<D> {
             .run_in_place(
                 op,
                 Operand::new(storage, &self.layout, self.dtype),
-                &[src.operand()],
+                &[src.operand(), position.operand()],
             )
             .map_err(device_failed(op.name()))
     }
