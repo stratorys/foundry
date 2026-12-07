@@ -1,3 +1,8 @@
+use std::rc::{
+    Rc,
+    Weak,
+};
+
 use tracing::error;
 
 use crate::graph::error::TraceError;
@@ -23,21 +28,35 @@ use crate::nn::{
 
 /// The storage of a traced tensor. `constant` names the inner buffer behind a
 /// constant, kept when a capture writes a new version of it in place, so the
-/// next capture reads the constant again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// next capture reads the constant again. Its token keeps the constant alive.
+#[derive(Debug, Clone)]
 pub struct TraceStorage {
     value: Value,
     generation: u64,
-    constant: Option<ConstantId>,
+    constant: Option<ConstantRef>,
+}
+
+#[derive(Debug, Clone)]
+struct ConstantRef {
+    id: ConstantId,
+    // Held only for its count: the constant is freed once no token remains.
+    _keep_alive: Rc<()>,
+}
+
+/// A constant buffer on the inner device. It is freed at the next capture
+/// once no traced tensor holds its token.
+pub(super) struct ConstantSlot<S> {
+    pub(super) storage: Option<S>,
+    token: Weak<()>,
 }
 
 /// A device that records primitives instead of running them while a capture
 /// is open. Outside a capture it runs them on the inner device and keeps every
-/// result as a constant, so a model can be loaded through it. Constants live as
-/// long as the device.
+/// result as a constant, so a model can be loaded through it.
 pub struct TraceDevice<D: Device> {
-    inner: D,
-    constants: Vec<Option<D::Storage>>,
+    pub(super) inner: D,
+    pub(super) constants: Vec<ConstantSlot<D::Storage>>,
+    free_constants: Vec<ConstantId>,
     generation: u64,
     graph: Option<Graph>,
 }
@@ -47,6 +66,7 @@ impl<D: Device> TraceDevice<D> {
         Self {
             inner,
             constants: Vec::new(),
+            free_constants: Vec::new(),
             generation: 0,
             graph: None,
         }
@@ -60,14 +80,20 @@ impl<D: Device> TraceDevice<D> {
         &self,
         id: ConstantId,
     ) -> Option<&D::Storage> {
-        self.constants.get(id.0).and_then(Option::as_ref)
+        self.constants
+            .get(id.0)
+            .and_then(|slot| slot.storage.as_ref())
     }
 
+    pub fn is_capturing(&self) -> bool { self.graph.is_some() }
+
+    /// Opens a capture, after freeing the constants no tensor holds anymore.
     pub fn begin_capture(&mut self) -> Result<(), TraceError> {
         if self.graph.is_some() {
             error!(message = "A capture is already running.");
             return Err(TraceError::AlreadyCapturing);
         }
+        self.free_unused_constants();
         self.generation = self.generation.saturating_add(1);
         self.graph = Some(Graph::default());
         Ok(())
@@ -89,17 +115,82 @@ impl<D: Device> TraceDevice<D> {
         Ok(graph)
     }
 
-    fn add_constant(
+    /// Drops the open capture after a failure; its values become stale.
+    pub fn abort_capture(&mut self) {
+        if self.graph.take().is_some() {
+            self.generation = self.generation.saturating_add(1);
+        }
+    }
+
+    /// Wraps a storage returned by `execute` as a tensor with its output
+    /// layout.
+    pub fn output_tensor(
+        storage: TraceStorage,
+        output: &NodeInput,
+    ) -> Tensor<Self> {
+        Tensor::from_parts(storage, output.layout, output.dtype)
+    }
+
+    pub(super) fn add_constant(
         &mut self,
         storage: D::Storage,
     ) -> TraceStorage {
-        let id = ConstantId(self.constants.len());
-        self.constants.push(Some(storage));
+        let token = Rc::new(());
+        let slot = ConstantSlot {
+            storage: Some(storage),
+            token: Rc::downgrade(&token),
+        };
+        let id = match self.free_constants.pop() {
+            Some(id) => {
+                if let Some(free) = self.constants.get_mut(id.0) {
+                    *free = slot;
+                }
+                id
+            }
+            None => {
+                self.constants.push(slot);
+                ConstantId(self.constants.len().saturating_sub(1))
+            }
+        };
         TraceStorage {
             value: Value::Constant(id),
             generation: self.generation,
-            constant: Some(id),
+            constant: Some(ConstantRef {
+                id,
+                _keep_alive: token,
+            }),
         }
+    }
+
+    /// A traced storage for an existing constant, while a tensor still holds
+    /// it.
+    pub(super) fn constant_storage(
+        &self,
+        id: ConstantId,
+    ) -> Option<TraceStorage> {
+        let token = self.constants.get(id.0)?.token.upgrade()?;
+        Some(TraceStorage {
+            value: Value::Constant(id),
+            generation: self.generation,
+            constant: Some(ConstantRef {
+                id,
+                _keep_alive: token,
+            }),
+        })
+    }
+
+    fn free_unused_constants(&mut self) {
+        let free = self
+            .constants
+            .iter_mut()
+            .zip(0..)
+            .filter(|(slot, _)| slot.storage.is_some() && slot.token.strong_count() == 0)
+            .map(|(slot, id)| {
+                slot.storage = None;
+                ConstantId(id)
+            })
+            .collect::<Vec<ConstantId>>();
+        self.free_constants.extend(free);
     }
 
     fn add_input(
@@ -127,7 +218,7 @@ impl<D: Device> TraceDevice<D> {
     }
 
     fn constant_operands<'storage>(
-        constants: &'storage [Option<D::Storage>],
+        constants: &'storage [ConstantSlot<D::Storage>],
         inputs: &[Operand<'storage, &TraceStorage>],
         generation: u64,
     ) -> Result<Vec<Operand<'storage, &'storage D::Storage>>, TraceError> {
@@ -137,7 +228,7 @@ impl<D: Device> TraceDevice<D> {
                 let id = constant_of(input.storage(), generation)?;
                 let storage = constants
                     .get(id.0)
-                    .and_then(Option::as_ref)
+                    .and_then(|slot| slot.storage.as_ref())
                     .ok_or_else(|| unknown_constant(id))?;
                 Ok(Operand::new(storage, input.layout(), input.dtype()))
             })
@@ -245,14 +336,14 @@ impl<D: Device> Device for TraceDevice<D> {
         inputs: &[Operand<&Self::Storage>],
     ) -> Result<(), Self::Error> {
         let generation = self.generation;
-        let target_storage = **target.storage();
+        let target_storage = (*target.storage()).clone();
         if self.graph.is_none() {
             let id = constant_of(&target_storage, generation)?;
-            let slot = self
+            let mut storage = self
                 .constants
                 .get_mut(id.0)
+                .and_then(|slot| slot.storage.take())
                 .ok_or_else(|| unknown_constant(id))?;
-            let mut storage = slot.take().ok_or_else(|| unknown_constant(id))?;
             let result =
                 Self::constant_operands(&self.constants, inputs, generation).and_then(|operands| {
                     self.inner
@@ -264,7 +355,7 @@ impl<D: Device> Device for TraceDevice<D> {
                         .map_err(inner_failed)
                 });
             if let Some(slot) = self.constants.get_mut(id.0) {
-                *slot = Some(storage);
+                slot.storage = Some(storage);
             }
             return result;
         }
@@ -302,10 +393,14 @@ fn resolve(
     if storage.generation == generation {
         return Ok(storage.value);
     }
-    storage.constant.map(Value::Constant).ok_or_else(|| {
-        error!(message = "A value of a finished capture was used.", value = ?storage.value);
-        TraceError::StaleValue
-    })
+    storage
+        .constant
+        .as_ref()
+        .map(|constant| Value::Constant(constant.id))
+        .ok_or_else(|| {
+            error!(message = "A value of a finished capture was used.", value = ?storage.value);
+            TraceError::StaleValue
+        })
 }
 
 fn constant_of(
@@ -335,7 +430,7 @@ fn node_input(
     })
 }
 
-fn inner_failed<E: std::error::Error>(error: E) -> TraceError {
+pub(super) fn inner_failed<E: std::error::Error>(error: E) -> TraceError {
     error!(message = "The traced device failed.", %error);
     TraceError::Device
 }
@@ -345,7 +440,7 @@ fn not_capturing() -> TraceError {
     TraceError::NotCapturing
 }
 
-fn unknown_constant(id: ConstantId) -> TraceError {
+pub(super) fn unknown_constant(id: ConstantId) -> TraceError {
     error!(message = "A constant id does not exist.", ?id);
     TraceError::UnknownConstant
 }

@@ -15,7 +15,6 @@ use foundry::generate::{
     Sampling,
     generate,
 };
-use foundry::nn::Device;
 use foundry::tokenizer::{
     ChatTemplate,
     IncrementalDecoder,
@@ -36,13 +35,14 @@ use crate::cli::command::{
     vocab_size,
 };
 use crate::cli::error::CliError;
+use crate::cli::execution::Execution;
 use crate::cli::{
     GenerateArgs,
     SamplingArgs,
 };
 
-pub fn generate_command<D: Device>(
-    open_device: impl FnOnce() -> Result<D, CliError>,
+pub fn generate_command<X: Execution>(
+    open_device: impl FnOnce() -> Result<X::Device, CliError>,
     backend: &str,
     args: &GenerateArgs,
 ) -> Result<(), CliError> {
@@ -78,7 +78,13 @@ pub fn generate_command<D: Device>(
         .eos_token_id()
         .unwrap_or_else(|| config.eos_token_id());
     let mut device = open_device()?;
-    let llama = load_llama(&mut device, &args.model, &config, &weights, max_cache_len)?;
+    let llama = X::model(load_llama(
+        &mut device,
+        &args.model,
+        &config,
+        &weights,
+        max_cache_len,
+    )?);
     let mut decoder = tokenizer.incremental_decoder(true);
     let mut out = std::io::stdout().lock();
     let mut stream_error = None;

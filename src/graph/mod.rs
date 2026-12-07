@@ -1,7 +1,13 @@
+mod causal_lm;
 mod error;
+mod execute;
 mod ir;
 mod trace;
 
+pub use self::causal_lm::{
+    CapturedLm,
+    CapturedLmError,
+};
 pub use self::error::TraceError;
 pub use self::ir::{
     ConstantId,

@@ -371,6 +371,18 @@ impl<D: Device> Tensor<D> {
         Ok(Self::from_storage(storage, dtype, shape))
     }
 
+    pub(crate) fn from_parts(
+        storage: D::Storage,
+        layout: Layout,
+        dtype: DType,
+    ) -> Self {
+        Self {
+            storage: Rc::new(storage),
+            layout,
+            dtype,
+        }
+    }
+
     fn from_storage(
         storage: D::Storage,
         dtype: DType,

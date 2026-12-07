@@ -1,6 +1,7 @@
 mod chat;
 mod command;
 mod error;
+mod execution;
 mod text;
 
 use std::fmt;
@@ -24,6 +25,7 @@ use foundry::bench::{
     TimingScope,
 };
 use foundry::generate::SamplingOverrides;
+use foundry::graph::TraceDevice;
 use foundry::nn::{
     Device,
     ProfileMode,
@@ -40,6 +42,12 @@ use self::command::{
 };
 pub use self::error::CliError;
 use self::error::ModelIdError;
+use self::execution::{
+    Eager,
+    Execution,
+    ExecutionMode,
+    Graph,
+};
 use self::text::generate_command;
 
 #[derive(Parser)]
@@ -53,6 +61,15 @@ pub struct Cli {
         help = "Device backend, among those compiled in; defaults to the first one."
     )]
     pub device: Option<Backend>,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value = "eager",
+        help = "Run each primitive when the model calls it (eager), or capture each forward pass \
+                as a graph and execute it (graph)."
+    )]
+    pub execution: ExecutionMode,
 }
 
 #[derive(Debug, PartialEq, Subcommand)]
@@ -379,10 +396,19 @@ pub fn execute(cli: Cli) -> Result<(), CliError> {
             error!(message = "No backend is compiled in.");
             CliError::NoBackend
         })?;
-    run_on(backend, CommandTask(cli.command))
+    run_on(
+        backend,
+        CommandTask {
+            command: cli.command,
+            execution: cli.execution,
+        },
+    )
 }
 
-struct CommandTask(Command);
+struct CommandTask {
+    command: Command,
+    execution: ExecutionMode,
+}
 
 impl DeviceTask for CommandTask {
     type Output = Result<(), CliError>;
@@ -399,21 +425,34 @@ impl DeviceTask for CommandTask {
             })
         };
         let device = backend.name();
-        match self.0 {
-            Command::Download {
-                model,
-            } => download(&model),
-            Command::Run {
-                model,
-                prompt_ids,
-                max_new_tokens,
-            } => run(|| open(None), device, &model, &prompt_ids, max_new_tokens),
-            Command::Generate(args) => generate_command(|| open(None), device, &args),
-            Command::Chat(args) => chat_command(|| open(None), &args),
-            Command::Bench(args) => bench_command(|| open(args.profile), device, &args),
-            Command::BenchCompare(args) => bench_compare_command(&args),
-            Command::Eval(args) => eval_command(|| open(None), device, &args),
+        match self.execution {
+            ExecutionMode::Eager => dispatch::<Eager<D>>(self.command, device, open),
+            ExecutionMode::Graph => dispatch::<Graph<D>>(self.command, device, |profile| {
+                open(profile).map(TraceDevice::new)
+            }),
         }
+    }
+}
+
+fn dispatch<X: Execution>(
+    command: Command,
+    device: &str,
+    open: impl FnOnce(Option<ProfileMode>) -> Result<X::Device, CliError>,
+) -> Result<(), CliError> {
+    match command {
+        Command::Download {
+            model,
+        } => download(&model),
+        Command::Run {
+            model,
+            prompt_ids,
+            max_new_tokens,
+        } => run::<X>(|| open(None), device, &model, &prompt_ids, max_new_tokens),
+        Command::Generate(args) => generate_command::<X>(|| open(None), device, &args),
+        Command::Chat(args) => chat_command::<X>(|| open(None), &args),
+        Command::Bench(args) => bench_command::<X>(|| open(args.profile), device, &args),
+        Command::BenchCompare(args) => bench_compare_command(&args),
+        Command::Eval(args) => eval_command::<X>(|| open(None), device, &args),
     }
 }
 
@@ -433,6 +472,7 @@ mod tests {
     };
 
     use crate::cli::error::ModelIdError;
+    use crate::cli::execution::ExecutionMode;
     use crate::cli::{
         BenchArgs,
         BenchCompareArgs,
@@ -588,6 +628,37 @@ mod tests {
             })
             .map_err(|e| e.kind());
         assert_eq!(batch, Ok(NonZeroU32::new(8)), "batch of eight sequences");
+    }
+
+    #[test]
+    fn execution_defaults_to_eager_and_accepts_graph_on_any_command() {
+        let execution = |line: &str| {
+            Cli::try_parse_from(line.split_whitespace())
+                .map(|cli| cli.execution)
+                .map_err(|e| e.kind())
+        };
+        assert_eq!(
+            execution("foundry run --model a/b --prompt-ids 1 --max-new-tokens 1"),
+            Ok(ExecutionMode::Eager),
+            "eager by default"
+        );
+        assert_eq!(
+            execution(
+                "foundry --execution graph run --model a/b --prompt-ids 1 --max-new-tokens 1"
+            ),
+            Ok(ExecutionMode::Graph),
+            "before the command"
+        );
+        assert_eq!(
+            execution("foundry chat a/b --execution graph"),
+            Ok(ExecutionMode::Graph),
+            "after the command"
+        );
+        assert_eq!(
+            execution("foundry --execution lazy chat a/b"),
+            Err(ErrorKind::InvalidValue),
+            "an unknown mode"
+        );
     }
 
     #[test]

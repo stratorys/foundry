@@ -17,4 +17,7 @@ pub enum TraceError {
 
     #[error("A constant id does not exist.")]
     UnknownConstant,
+
+    #[error("A graph value is missing during execution.")]
+    MissingValue,
 }

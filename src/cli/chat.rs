@@ -38,6 +38,7 @@ use crate::cli::command::{
     vocab_size,
 };
 use crate::cli::error::CliError;
+use crate::cli::execution::Execution;
 use crate::cli::text::{
     now,
     output_error,
@@ -71,8 +72,8 @@ struct Conversation<'chat> {
     history: Vec<Message>,
 }
 
-pub fn chat_command<D: Device>(
-    open_device: impl FnOnce() -> Result<D, CliError>,
+pub fn chat_command<X: Execution>(
+    open_device: impl FnOnce() -> Result<X::Device, CliError>,
     args: &ChatArgs,
 ) -> Result<(), CliError> {
     let directory = resolve_snapshot(&args.model)?;
@@ -119,7 +120,13 @@ pub fn chat_command<D: Device>(
         initial,
     };
     let mut device = open_device()?;
-    let llama = load_llama(&mut device, &args.model, &config, &weights, capacity)?;
+    let llama = X::model(load_llama(
+        &mut device,
+        &args.model,
+        &config,
+        &weights,
+        capacity,
+    )?);
     let mut session = Session::new(&mut device, &llama, capacity, seed).map_err(|error| {
         error!(message = "Starting the chat session failed.", %error);
         CliError::Generate

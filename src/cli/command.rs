@@ -75,6 +75,7 @@ use tracing::{
 };
 
 use crate::cli::error::CliError;
+use crate::cli::execution::Execution;
 use crate::cli::text::{
     chat_prompt_ids,
     now,
@@ -115,8 +116,8 @@ struct EvalRecord {
     baseline: Vec<BaselineReport>,
 }
 
-pub fn run<D: Device>(
-    open_device: impl FnOnce() -> Result<D, CliError>,
+pub fn run<X: Execution>(
+    open_device: impl FnOnce() -> Result<X::Device, CliError>,
     backend: &str,
     model: &ModelId,
     prompt_ids: &[u32],
@@ -136,7 +137,13 @@ pub fn run<D: Device>(
             );
             CliError::SeqLenOverflow
         })?;
-    let llama = load_llama(&mut device, model, &config, &weights, max_cache_len)?;
+    let llama = X::model(load_llama(
+        &mut device,
+        model,
+        &config,
+        &weights,
+        max_cache_len,
+    )?);
     let generation = generate(
         &mut device,
         &llama,
@@ -166,8 +173,8 @@ pub fn run<D: Device>(
     })
 }
 
-pub fn bench_command<D: Device>(
-    open_device: impl FnOnce() -> Result<D, CliError>,
+pub fn bench_command<X: Execution>(
+    open_device: impl FnOnce() -> Result<X::Device, CliError>,
     backend: &str,
     args: &BenchArgs,
 ) -> Result<(), CliError> {
@@ -253,7 +260,13 @@ pub fn bench_command<D: Device>(
                        representative."
         );
     }
-    let llama = load_llama(&mut device, &args.model, &config, &weights, max_cache_len)?;
+    let llama = X::model(load_llama(
+        &mut device,
+        &args.model,
+        &config,
+        &weights,
+        max_cache_len,
+    )?);
     let report = bench(
         &mut device,
         &llama,
@@ -462,8 +475,8 @@ fn write_engines(
     })
 }
 
-pub fn eval_command<D: Device>(
-    open_device: impl FnOnce() -> Result<D, CliError>,
+pub fn eval_command<X: Execution>(
+    open_device: impl FnOnce() -> Result<X::Device, CliError>,
     backend: &str,
     args: &EvalArgs,
 ) -> Result<(), CliError> {
@@ -510,8 +523,14 @@ pub fn eval_command<D: Device>(
     let mut device = open_device()?;
     let device_name = device.device_name();
     info!(message = "Selected the device.", %device_name);
-    let llama = load_llama(&mut device, &args.model, &config, &weights, max_cache_len)?;
-    let modules = llama.named_modules();
+    let llama = X::model(load_llama(
+        &mut device,
+        &args.model,
+        &config,
+        &weights,
+        max_cache_len,
+    )?);
+    let modules = X::llama(&llama).named_modules();
     let reference_reports = references
         .iter()
         .map(|reference| {
