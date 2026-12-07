@@ -25,6 +25,13 @@ pub const GEMV_SIMD_WIDTH: usize = 32;
 pub const GEMV_SIMDGROUPS: usize = 8;
 pub const GEMV_COLS: usize = 4;
 pub const GEMV_VECTOR: usize = 8;
+// Multi-row matmul: each threadgroup of GEMM_THREADS threads (four simdgroups)
+// computes a GEMM_TILE x GEMM_TILE output tile, GEMM_BK elements of k at a
+// time. Below GEMM_MIN_ROWS rows, most of each tile would be padding.
+pub const GEMM_TILE: usize = 64;
+pub const GEMM_BK: usize = 16;
+pub const GEMM_THREADS: usize = 128;
+pub const GEMM_MIN_ROWS: usize = 16;
 
 #[repr(C)]
 pub struct StridedArgs {
@@ -245,6 +252,17 @@ impl MatmulDispatch {
         })
     }
 
+    pub fn gemm(geometry: &MatmulGeometry) -> Result<Self, MetalError> {
+        Ok(Self {
+            grid: MTLSize {
+                width: geometry.n.div_ceil(GEMM_TILE),
+                height: geometry.m.div_ceil(GEMM_TILE),
+                depth: geometry.batch.numel(),
+            },
+            ..Self::new(geometry)?
+        })
+    }
+
     pub fn gemv(geometry: &MatmulGeometry) -> Result<Self, MetalError> {
         Ok(Self {
             grid: MTLSize {
@@ -263,12 +281,18 @@ impl MatmulDispatch {
 /// `GEMV_VECTOR` consecutive elements, so both must be contiguous along `k`
 /// and every run must start at a multiple of `GEMV_VECTOR` elements.
 pub fn is_gemv_ready(geometry: &MatmulGeometry) -> bool {
+    geometry.m == 1 && is_k_vector_ready(geometry)
+}
+
+/// Both operands can be read as aligned runs of `GEMV_VECTOR` consecutive
+/// elements along `k`, in every row of `lhs` and every column of `rhs`.
+pub fn is_k_vector_ready(geometry: &MatmulGeometry) -> bool {
     let is_aligned = |value: usize| value.is_multiple_of(GEMV_VECTOR);
     let lhs = &geometry.lhs;
     let rhs = &geometry.rhs;
-    geometry.m == 1
-        && geometry.k > 0
+    geometry.k > 0
         && is_aligned(geometry.k)
+        && (geometry.m == 1 || is_aligned(lhs.row_stride))
         && lhs.col_stride == 1
         && rhs.row_stride == 1
         && is_aligned(lhs.offset)
@@ -277,6 +301,10 @@ pub fn is_gemv_ready(geometry: &MatmulGeometry) -> bool {
         && lhs.batch_strides.iter().copied().all(is_aligned)
         && rhs.batch_strides.iter().copied().all(is_aligned)
 }
+
+/// The GEMM kernel reads operands through their strides, so only the row
+/// count matters.
+pub fn is_gemm_ready(geometry: &MatmulGeometry) -> bool { geometry.m >= GEMM_MIN_ROWS }
 
 pub fn is_matmul_ready(
     matrix: &MatrixLayout,
@@ -329,6 +357,7 @@ mod tests {
     use crate::backends::metal::args::{
         MatmulGeometry,
         MatrixLayout,
+        is_gemm_ready,
         is_gemv_ready,
         slice_offset,
     };
@@ -365,6 +394,21 @@ mod tests {
             .map(|geometry| geometry.profile_key()),
             Some("matmul b24 m1 k128 n512".to_owned()),
             "batch dims are multiplied"
+        );
+    }
+
+    #[test]
+    fn gemm_needs_at_least_sixteen_rows() {
+        assert_eq!(
+            [1, 15, 16, 512].map(|m| {
+                MatmulGeometry::of(
+                    &Layout::contiguous(Shape::try_from([m, 3]).expect("valid shape")),
+                    &Layout::contiguous(Shape::try_from([3, 5]).expect("valid shape")),
+                )
+                .map(|geometry| is_gemm_ready(&geometry))
+            }),
+            [Some(false), Some(false), Some(true), Some(true)],
+            "1 and 15 rows use another kernel, 16 and 512 rows the GEMM"
         );
     }
 
